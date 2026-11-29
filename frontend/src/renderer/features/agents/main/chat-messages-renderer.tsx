@@ -39,7 +39,9 @@ function shouldShowPendingTurnPlanning(
 ): boolean {
   const lastMessageRole = messages[messages.length - 1]?.role as string | undefined
   const hasOptimisticUserMessage =
-    lastMessageRole === "user" || lastMessageRole === "agent"
+    lastMessageRole === "user" ||
+    lastMessageRole === "agent" ||
+    lastMessageRole === "assistant"
   // Render immediately for a new chat's first turn: don't wait for the
   // runtime/SSE signals to arrive before showing the loading animation.
   return (

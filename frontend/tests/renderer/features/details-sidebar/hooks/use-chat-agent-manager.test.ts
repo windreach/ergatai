@@ -5,7 +5,7 @@ const mocks = vi.hoisted(() => ({
   bindings: [] as Array<Record<string, unknown>>,
   refetchResult: [] as Array<Record<string, unknown>>,
   createConversation: vi.fn(),
-  spawnAgent: vi.fn(),
+  ensureAgent: vi.fn(),
   invalidateBindings: vi.fn(),
   toastInfo: vi.fn(),
   toastError: vi.fn(),
@@ -21,8 +21,8 @@ vi.mock("../../../../../src/renderer/lib/trpc", () => ({
           refetch: vi.fn(async () => ({ data: mocks.refetchResult })),
         }),
       },
-      spawnAgent: {
-        useMutation: () => ({ mutateAsync: mocks.spawnAgent }),
+      ensureAgent: {
+        useMutation: () => ({ mutateAsync: mocks.ensureAgent }),
       },
     },
     useUtils: () => ({
@@ -90,7 +90,7 @@ describe("useChatAgentManager", () => {
       },
     ]
     mocks.createConversation.mockResolvedValue({ id: "conv_new" })
-    mocks.spawnAgent.mockResolvedValue({ agent_id: "agent_new" })
+    mocks.ensureAgent.mockResolvedValue({ agent_id: "agent_new" })
   })
 
   it("reuses an existing participant instead of spawning a duplicate", async () => {
@@ -115,12 +115,12 @@ describe("useChatAgentManager", () => {
       "conv_existing",
     )
     expect(mocks.createConversation).not.toHaveBeenCalled()
-    expect(mocks.spawnAgent).not.toHaveBeenCalled()
+    expect(mocks.ensureAgent).not.toHaveBeenCalled()
   })
 
   it("creates only one agent when the same profile is selected twice", async () => {
     let finishSpawn: ((value: { agent_id: string }) => void) | undefined
-    mocks.spawnAgent.mockImplementation(
+    mocks.ensureAgent.mockImplementation(
       () =>
         new Promise((resolve) => {
           finishSpawn = resolve
@@ -133,11 +133,11 @@ describe("useChatAgentManager", () => {
       first = result.current.handleSelectAgent(claude)
       // The second click happens while the first spawn is still in flight.
       await result.current.handleSelectAgent(claude)
-      await waitFor(() => expect(mocks.spawnAgent).toHaveBeenCalledTimes(1))
+      await waitFor(() => expect(mocks.ensureAgent).toHaveBeenCalledTimes(1))
     })
 
     expect(mocks.createConversation).toHaveBeenCalledTimes(1)
-    expect(mocks.spawnAgent).toHaveBeenCalledTimes(1)
+    expect(mocks.ensureAgent).toHaveBeenCalledTimes(1)
     // The menu entry is hidden locally while the backend list catches up.
     expect(result.current.availableAgents).toHaveLength(0)
 
@@ -168,7 +168,7 @@ describe("useChatAgentManager", () => {
 
     expect(mocks.toastInfo).toHaveBeenCalled()
     expect(mocks.createConversation).not.toHaveBeenCalled()
-    expect(mocks.spawnAgent).not.toHaveBeenCalled()
+    expect(mocks.ensureAgent).not.toHaveBeenCalled()
   })
 
   it("does not create agents before a chat exists", async () => {
@@ -180,6 +180,6 @@ describe("useChatAgentManager", () => {
 
     expect(mocks.toastError).toHaveBeenCalled()
     expect(mocks.createConversation).not.toHaveBeenCalled()
-    expect(mocks.spawnAgent).not.toHaveBeenCalled()
+    expect(mocks.ensureAgent).not.toHaveBeenCalled()
   })
 })
