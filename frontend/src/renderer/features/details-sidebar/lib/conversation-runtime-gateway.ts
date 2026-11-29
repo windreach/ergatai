@@ -89,6 +89,8 @@ type RuntimeChannel = {
   stopTimer?: ReturnType<typeof setTimeout>
   retryAttempt: number
   forceSnapshot?: boolean
+  /** Events at or below this sequence are replayed history, not live progress. */
+  historyUntilSequence?: number
 }
 
 const MAX_EVENTS = 5_000
@@ -196,7 +198,10 @@ function applyTerminalTaskRuntimeEvent(
 function connect(conversationId: string) {
   const channel = channels.get(conversationId)
   if (!channel || channel.unsubscribe) return
-  log.debug("connect", { conversationId, afterSequence: channel.state.epoch ? channel.state.lastSequence : undefined })
+  const afterSequence = channel.forceSnapshot
+    ? undefined
+    : channel.state.lastSequence || undefined
+  log.debug("connect", { conversationId, afterSequence })
 
   if (channel.reconnectTimer) {
     clearTimeout(channel.reconnectTimer)
@@ -212,9 +217,7 @@ function connect(conversationId: string) {
   channel.unsubscribe = trpcClient.ergatai.subscribeConversationRuntime.subscribe(
     {
       conversationId,
-      afterSequence: channel.forceSnapshot
-        ? undefined
-        : (channel.state.epoch ? channel.state.lastSequence : undefined),
+      afterSequence,
     },
     {
       onData: (message) => {
@@ -232,13 +235,11 @@ function connect(conversationId: string) {
           channel.state = mergeSnapshot(conversationId, channel.state, message.snapshot)
           channel.retryAttempt = 0
           channel.forceSnapshot = false
-          // Keep persisted sequence only while a turn is active. Clearing it on
-          // terminal turns avoids stale high-water marks blocking the next turn.
-          if (channel.state.status === "completed" || channel.state.status === "error") {
-            removePersistedSequence(conversationId)
-          } else {
-            persistSequence(conversationId, channel.state.lastSequence)
-          }
+          channel.historyUntilSequence = message.snapshot.lastSequence
+          // Runtime sequences are monotonic across turns and backend restarts.
+          // Retain terminal cursors too, so reopening a completed conversation
+          // requests an empty incremental snapshot instead of all history.
+          persistSequence(conversationId, channel.state.lastSequence, "stream")
 
           // Rebuild terminal tasks from replayable events. A reset replaces the
           // store; otherwise only events past the previous high-water mark are
@@ -259,6 +260,9 @@ function connect(conversationId: string) {
         } else {
           const event = message.event
           if (event.conversationId !== conversationId) return
+          // Replayed history must not flip the live status. A long conversation
+          // replays many finished turns, and each turn_started would look streaming.
+          const historical = event.sequence <= (channel.historyUntilSequence ?? 0)
 
           // Retry status is ephemeral and lives outside the replayable turn
           // events. Update it in place so each attempt does not create a new
@@ -267,7 +271,7 @@ function connect(conversationId: string) {
             if (event.sequence <= channel.state.lastSequence) return
             if (event.sequence > channel.state.lastSequence + 1) {
               channel.forceSnapshot = true
-              removePersistedSequence(conversationId)
+              removePersistedSequence(conversationId, "stream")
               channel.state = {
                 ...channel.state,
                 connectionStatus: "reconnecting",
@@ -275,6 +279,16 @@ function connect(conversationId: string) {
               }
               notify(channel)
               reconnect(conversationId, 0)
+              return
+            }
+
+            if (historical) {
+              channel.state = {
+                ...channel.state,
+                lastSequence: event.sequence,
+                updatedAtMs: event.timestampMs,
+              }
+              notify(channel)
               return
             }
 
@@ -304,12 +318,31 @@ function connect(conversationId: string) {
               lastSequence: event.sequence,
               updatedAtMs: event.timestampMs,
             }
-            if (channel.state.status === "completed" || channel.state.status === "error") {
-              removePersistedSequence(conversationId)
-            } else {
-              persistSequence(conversationId, channel.state.lastSequence)
+            persistSequence(conversationId, channel.state.lastSequence, "stream")
+            notify(channel)
+            return
+          }
+
+          // Deduplicate before turn changes or terminal side effects. A
+          // reconnect can overlap the snapshot high-water mark, and terminal
+          // deltas are append-only in the terminal store.
+          if (event.sequence <= channel.state.lastSequence) return
+
+          if (event.sequence > channel.state.lastSequence + 1) {
+            log.warn("runtime event gap detected", {
+              conversationId,
+              expected: channel.state.lastSequence + 1,
+              received: event.sequence,
+            })
+            channel.forceSnapshot = true
+            removePersistedSequence(conversationId, "stream")
+            channel.state = {
+              ...channel.state,
+              connectionStatus: "reconnecting",
+              error: i18n.t('Runtime event gap detected'),
             }
             notify(channel)
+            reconnect(conversationId, 0)
             return
           }
 
@@ -321,7 +354,9 @@ function connect(conversationId: string) {
             )
             channel.state = {
               ...channel.state,
-              status: resolveRuntimeStatusAfterEvent(channel.state.status, event.event),
+              status: historical
+                ? channel.state.status
+                : resolveRuntimeStatusAfterEvent(channel.state.status, event.event),
               retry:
                 event.event.type === "done" && event.event.stop_reason !== "error"
                   ? undefined
@@ -332,33 +367,8 @@ function connect(conversationId: string) {
               startedAtMs: event.timestampMs,
               updatedAtMs: event.timestampMs,
             }
-            // Persist lastSequence for new turn, but clear it if the turn is
-            // already terminal so the next turn starts from a clean snapshot.
-            if (channel.state.status === "completed" || channel.state.status === "error") {
-              removePersistedSequence(conversationId)
-            } else {
-              persistSequence(conversationId, channel.state.lastSequence)
-            }
+            persistSequence(conversationId, channel.state.lastSequence, "stream")
             notify(channel)
-            return
-          }
-          if (event.sequence <= channel.state.lastSequence) return
-
-          if (event.sequence > channel.state.lastSequence + 1) {
-            log.warn("runtime event gap detected", {
-              conversationId,
-              expected: channel.state.lastSequence + 1,
-              received: event.sequence,
-            })
-            channel.forceSnapshot = true
-            removePersistedSequence(conversationId)
-            channel.state = {
-              ...channel.state,
-              connectionStatus: "reconnecting",
-              error: i18n.t('Runtime event gap detected'),
-            }
-            notify(channel)
-            reconnect(conversationId, 0)
             return
           }
 
@@ -369,7 +379,9 @@ function connect(conversationId: string) {
           )
           channel.state = {
             ...channel.state,
-            status: resolveRuntimeStatusAfterEvent(channel.state.status, event.event),
+            status: historical
+              ? channel.state.status
+              : resolveRuntimeStatusAfterEvent(channel.state.status, event.event),
             retry:
               event.event.type === "done" && event.event.stop_reason !== "error"
                 ? undefined
@@ -378,13 +390,7 @@ function connect(conversationId: string) {
             events: [...channel.state.events, event].slice(-MAX_EVENTS),
             updatedAtMs: event.timestampMs,
           }
-          // Persist lastSequence while streaming; clear it once terminal so a
-          // later turn cannot be skipped due to a stale high-water mark.
-          if (channel.state.status === "completed" || channel.state.status === "error") {
-            removePersistedSequence(conversationId)
-          } else {
-            persistSequence(conversationId, channel.state.lastSequence)
-          }
+          persistSequence(conversationId, channel.state.lastSequence, "stream")
         }
 
         notify(channel)
@@ -466,8 +472,9 @@ export function subscribeConversationRuntime(
 ): () => void {
   let channel = channels.get(conversationId)
   if (!channel) {
-    // Restore lastSequence from localStorage to enable stream resumption after UI reload
-    const persistedSequence = readPersistedSequence(conversationId) ?? 0
+    // Restore the backend stream cursor independently from local message
+    // ordering so the first connection after a reload is incremental.
+    const persistedSequence = readPersistedSequence(conversationId, "stream") ?? 0
     channel = {
       state: {
         conversationId,

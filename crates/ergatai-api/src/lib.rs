@@ -26,6 +26,7 @@ use ergatai_core::nats;
 pub mod api;
 pub mod constants;
 pub mod context;
+pub mod lock_conflict_notice;
 pub mod lock_permission;
 pub mod mcp;
 
@@ -409,7 +410,11 @@ pub fn build_rest_app(state: AppState) -> Router {
             "/api/v1/agents/{id}/resume",
             post(api::agents::resume_agent),
         )
-        .route("/api/v1/agents/{id}/prompt", post(api::agents::prompt_agent))
+        .route(
+            "/api/v1/agents/{id}/prompt",
+            post(api::agents::prompt_agent)
+                .layer(axum::extract::DefaultBodyLimit::max(50 * 1024 * 1024)),
+        )
         // ACP monitoring endpoints
         .route("/api/v1/agents/{id}/plan", get(api::agents::get_agent_plan))
         .route("/api/v1/files/read", get(api::files::read_file))        .route(
@@ -663,7 +668,8 @@ pub fn build_rest_app(state: AppState) -> Router {
         .route(
             "/api/v1/conversations/{conversation_id}/messages",
             get(api::user_conversations::list_conversation_messages)
-                .post(api::user_conversations::create_conversation_messages),
+                .post(api::user_conversations::create_conversation_messages)
+                .layer(axum::extract::DefaultBodyLimit::max(50 * 1024 * 1024)),
         )
         .route(
             "/api/v1/conversations/{conversation_id}/import-state",
@@ -680,7 +686,8 @@ pub fn build_rest_app(state: AppState) -> Router {
         .route(
             "/api/v1/conversations/{conversation_id}/initial-prompt",
             get(api::user_conversations::get_initial_prompt)
-                .post(api::user_conversations::create_initial_prompt),
+                .post(api::user_conversations::create_initial_prompt)
+                .layer(axum::extract::DefaultBodyLimit::max(50 * 1024 * 1024)),
         )
         .route(
             "/api/v1/conversations/{conversation_id}/runtime",
@@ -798,6 +805,10 @@ pub fn build_rest_app(state: AppState) -> Router {
             get(api::collaboration_sessions::get_global_dag_visualization),
         )
         .with_state(state.clone())
+        // Raise the default request body limit (axum default is 2 MB) so large
+        // prompts / conversation messages (e.g. pasted text, attachments) do
+        // not fail with 413 "Failed to buffer the request body".
+        .layer(axum::extract::DefaultBodyLimit::max(50 * 1024 * 1024))
         // Auth middleware (exempts /health, /ready, /metrics)
         // Added FIRST (innermost) so it executes AFTER method_validation but BEFORE router.
         .layer(middleware::from_fn_with_state(

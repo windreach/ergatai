@@ -134,7 +134,8 @@ pub use output_publisher::{
     get_global_output_publisher, set_global_output_publisher, NoOpOutputPublisher, OutputPublisher,
 };
 pub use permission::{
-    InteractivePermissionHandler, PermissionDecision, PermissionHandler, YoloPermissionHandler,
+    set_lock_conflict_notifier, InteractivePermissionHandler, LockConflictNotice,
+    LockConflictPhase, PermissionDecision, PermissionHandler, YoloPermissionHandler,
 };
 pub use permission_service::{
     global_permission_service, PermissionDecisionKind, PermissionEvent, PermissionRequestKind,

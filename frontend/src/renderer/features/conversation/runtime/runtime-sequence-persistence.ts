@@ -1,28 +1,33 @@
 /**
  * Runtime Sequence Persistence
  *
- * Shared utility for persisting runtime sequence numbers to localStorage.
- * Enables stream resumption after UI reload.
+ * Shared utility for persisting sequence numbers to localStorage.
  *
- * Phase 19: Extracted from runtime-session-store.ts and conversation-runtime-gateway.ts
- * to eliminate code duplication.
+ * Message ordering and SSE stream resumption use independent counters. They
+ * must not share a storage key: a local message sequence can move ahead of the
+ * backend stream cursor and cause the next runtime snapshot to skip events.
  */
 
 // ============================================================================
 // CONSTANTS - Storage keys for persistence
 // ============================================================================
 
-/**
- * localStorage key prefix for persisting runtime sequence numbers.
- * Enables stream resumption after UI reload.
- */
-const RUNTIME_SEQUENCE_STORAGE_PREFIX = "ergatai:runtime:sequence:"
+export type RuntimeSequenceStorage = "messages" | "stream"
+
+const SEQUENCE_STORAGE_PREFIXES: Record<RuntimeSequenceStorage, string> = {
+  // Preserve the existing key for message-session compatibility.
+  messages: "ergatai:runtime:sequence:",
+  stream: "ergatai:runtime-stream:sequence:",
+}
 
 /**
- * Get localStorage key for a conversation's runtime sequence.
+ * Get localStorage key for a conversation's sequence counter.
  */
-function getSequenceStorageKey(conversationId: string): string {
-  return `${RUNTIME_SEQUENCE_STORAGE_PREFIX}${conversationId}`
+function getSequenceStorageKey(
+  conversationId: string,
+  storage: RuntimeSequenceStorage,
+): string {
+  return `${SEQUENCE_STORAGE_PREFIXES[storage]}${conversationId}`
 }
 
 // ============================================================================
@@ -33,7 +38,10 @@ function getSequenceStorageKey(conversationId: string): string {
  * Safely read runtime sequence from localStorage.
  * Returns null if not found or on error.
  */
-export function readPersistedSequence(conversationId: string): number | null {
+export function readPersistedSequence(
+  conversationId: string,
+  storage: RuntimeSequenceStorage = "messages",
+): number | null {
   try {
     // Null guard for conversationId
     if (!conversationId || typeof conversationId !== "string") {
@@ -41,7 +49,7 @@ export function readPersistedSequence(conversationId: string): number | null {
       return null
     }
 
-    const key = getSequenceStorageKey(conversationId)
+    const key = getSequenceStorageKey(conversationId, storage)
     const value = localStorage.getItem(key)
     if (value === null || value.trim() === "") return null
 
@@ -58,7 +66,11 @@ export function readPersistedSequence(conversationId: string): number | null {
 /**
  * Safely write runtime sequence to localStorage.
  */
-export function persistSequence(conversationId: string, sequence: number): void {
+export function persistSequence(
+  conversationId: string,
+  sequence: number,
+  storage: RuntimeSequenceStorage = "messages",
+): void {
   try {
     // Null guard for conversationId
     if (!conversationId || typeof conversationId !== "string") {
@@ -72,7 +84,7 @@ export function persistSequence(conversationId: string, sequence: number): void 
       return
     }
 
-    const key = getSequenceStorageKey(conversationId)
+    const key = getSequenceStorageKey(conversationId, storage)
     localStorage.setItem(key, String(sequence))
   } catch (error) {
     console.warn("[RuntimeSequencePersistence] Failed to persist sequence:", error)
@@ -82,9 +94,12 @@ export function persistSequence(conversationId: string, sequence: number): void 
 /**
  * Safely remove runtime sequence from localStorage.
  */
-export function removePersistedSequence(conversationId: string): void {
+export function removePersistedSequence(
+  conversationId: string,
+  storage: RuntimeSequenceStorage = "messages",
+): void {
   try {
-    const key = getSequenceStorageKey(conversationId)
+    const key = getSequenceStorageKey(conversationId, storage)
     localStorage.removeItem(key)
   } catch (error) {
     console.warn("[RuntimeSequencePersistence] Failed to remove persisted sequence:", error)

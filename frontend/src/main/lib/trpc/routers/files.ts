@@ -45,6 +45,22 @@ import {
   pastedTextScopeSchema
 } from "../../validation/ids"
 
+/**
+ * Resolve the same platform data directory used by the Rust backend
+ * (`dirs::data_dir()`), so frontend-created pasted files live under the
+ * unified backend attachments directory.
+ */
+function getBackendDataDir(): string {
+  const home = app.getPath("home")
+  if (process.platform === "darwin") {
+    return join(home, "Library", "Application Support")
+  }
+  if (process.platform === "win32") {
+    return process.env.APPDATA || join(home, "AppData", "Roaming")
+  }
+  return process.env.XDG_DATA_HOME || join(home, ".local", "share")
+}
+
 // Directories to ignore when scanning
 const IGNORED_DIRS = new Set([
   ".git",
@@ -692,10 +708,15 @@ export const filesRouter = router({
     .mutation(async ({ input }) => {
       const { conversationId, text, filename } = input
 
-      // Create pasted directory in session folder
-      const sessionDir = join(app.getPath("userData"), "claude-sessions", conversationId)
-      const pastedDir = join(sessionDir, "pasted")
-      await mkdir(pastedDir, { recursive: true })
+      // Use the backend's unified attachments directory:
+      // ~/.local/share/ergatai/attachments/<conversationId>/ on Linux
+      const attachmentsDir = join(
+        getBackendDataDir(),
+        "ergatai",
+        "attachments",
+        conversationId,
+      )
+      await mkdir(attachmentsDir, { recursive: true })
 
       // Generate filename with timestamp
       const finalFilename = filename || `pasted_${Date.now()}.txt`
@@ -703,10 +724,10 @@ export const filesRouter = router({
       // Validate filename doesn't contain path separators or null bytes
       validateFileName(finalFilename)
 
-      const filePath = join(pastedDir, finalFilename)
+      const filePath = join(attachmentsDir, finalFilename)
 
-      // Ensure the resolved path stays within the pasted directory
-      validatePathSafe(filePath, pastedDir)
+      // Ensure the resolved path stays within the attachments directory
+      validatePathSafe(filePath, attachmentsDir)
 
       // Write file
       await writeFile(filePath, text, "utf-8")

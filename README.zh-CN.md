@@ -148,10 +148,33 @@ flowchart LR
 
 ## 下载与构建
 
-预编译的便携包发布在 [GitHub Releases](https://github.com/windreach/ergatai/releases) 页面（tag `v*`），
-每个 release 包含 `ergatai-portable-*.zip` 和桌面安装包（Linux `.AppImage`/`.deb`，macOS `.dmg`；暂不支持 Windows）与 `SHA256SUMS.txt`。
+预编译的便携包与桌面安装包发布在 [GitHub Releases](https://github.com/windreach/ergatai/releases) 页面（tag `v*`）。
+每个 release 包含 `ergatai-portable-*.zip`、桌面安装包（Linux `.AppImage`/`.deb`，macOS `.dmg`；暂不支持 Windows）与 `SHA256SUMS.txt`。
 
-本地构建：
+### 下载
+
+任选以下一种方式：
+
+1. **发给 agent 安装**：
+
+   ```text
+   读取 https://raw.githubusercontent.com/windreach/ergatai/main/docs/install.md 进行 Ergatai 的安装
+   ```
+
+2. **curl 一键安装**：
+
+   ```bash
+   curl -sSL https://raw.githubusercontent.com/windreach/ergatai/main/install.sh | bash
+   ```
+
+   指定版本 / 安装目录：`curl -sSL https://raw.githubusercontent.com/windreach/ergatai/main/install.sh | bash -s -- v0.1.0 /usr/local/bin`
+
+3. **手动从 GitHub Releases 下载** — 打开
+   [Releases 页面](https://github.com/windreach/ergatai/releases)，下载对应平台的资源
+   （`ergatai-portable-*.zip`、`*.AppImage`/`*.deb`/`*.dmg`），并用 `SHA256SUMS.txt` 校验。
+   完整步骤见 [`docs/install.md`](./docs/install.md)。
+
+### 本地构建
 
 - 便携包：`./scripts/bundle.sh` → `frontend/release/ergatai-portable-*.zip`
 - 打包应用：`./scripts/package.sh --platform linux|mac|all`

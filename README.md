@@ -152,10 +152,34 @@ flowchart LR
 
 ## Download & build
 
-Prebuilt portable bundles are published on the [GitHub Releases](https://github.com/windreach/ergatai/releases) page
-(tagged `v*`); each release ships `ergatai-portable-*.zip` and desktop installers (Linux `.AppImage`/`.deb`, macOS `.dmg`; Windows is not supported yet) plus `SHA256SUMS.txt`.
+Prebuilt portable bundles and desktop installers are published on the
+[GitHub Releases](https://github.com/windreach/ergatai/releases) page (tagged `v*`).
+Each release ships `ergatai-portable-*.zip`, desktop installers (Linux `.AppImage`/`.deb`,
+macOS `.dmg`; Windows is not supported yet) and `SHA256SUMS.txt`.
 
-Build locally:
+### Download
+
+Choose one of the following:
+
+1. **Send to an agent to install**:
+
+   ```text
+   Read https://raw.githubusercontent.com/windreach/ergatai/main/docs/install.md and install Ergatai
+   ```
+
+2. **One-click via curl** (Linux/macOS, auto-detects OS/arch):
+   ```bash
+   curl -sSL https://raw.githubusercontent.com/windreach/ergatai/main/install.sh | bash
+   ```
+
+   Pin a version / install dir: `curl -sSL https://raw.githubusercontent.com/windreach/ergatai/main/install.sh | bash -s -- v0.1.0 /usr/local/bin`
+
+3. **Manual download from GitHub Releases** — open the
+   [Releases page](https://github.com/windreach/ergatai/releases), download the asset for
+   your platform (`ergatai-portable-*.zip`, `*.AppImage`/`*.deb`/`*.dmg`), and verify it
+   against `SHA256SUMS.txt`. Full steps: [`docs/install.md`](./docs/install.md).
+
+### Build locally
 
 - Portable bundle: `./scripts/bundle.sh` → `frontend/release/ergatai-portable-*.zip`
 - Packaged app: `./scripts/package.sh --platform linux|mac|all`

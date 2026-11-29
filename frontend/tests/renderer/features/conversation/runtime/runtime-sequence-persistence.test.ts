@@ -38,4 +38,12 @@ describe("runtime-sequence-persistence", () => {
     expect(readPersistedSequence("conv-a")).toBe(1)
     expect(readPersistedSequence("conv-b")).toBe(2)
   })
+
+  it("keeps stream cursors separate from message ordering sequences", () => {
+    persistSequence("conv-1", 42, "messages")
+    persistSequence("conv-1", 7, "stream")
+
+    expect(readPersistedSequence("conv-1", "messages")).toBe(42)
+    expect(readPersistedSequence("conv-1", "stream")).toBe(7)
+  })
 })

@@ -21,21 +21,22 @@ vi.mock("@/features/conversation/runtime/message-correlation-service", () => {
     },
     transportOverrides: { externalMessageId: "msg_1000_000_0001" },
   }
-  return {
-    getMessageCorrelationService: vi.fn(() => ({
-      allocateExternalMessageId: vi.fn(async () => correlation.externalMessageId),
-      createCorrelation: vi.fn(async () => correlation),
-      createOptimisticMessage: vi.fn(async (input: any) => ({
-        id: input.externalMessageId ?? correlation.externalMessageId,
-        role: input.role,
-        parts: input.parts,
-        metadata: {
-          ...input.metadata,
-          externalMessageId: input.externalMessageId ?? correlation.externalMessageId,
-          streamSource: "local-transport",
-        },
-      })),
+  const service = {
+    allocateExternalMessageId: vi.fn(async () => correlation.externalMessageId),
+    createCorrelation: vi.fn(async () => correlation),
+    createOptimisticMessage: vi.fn(async (input: any) => ({
+      id: input.externalMessageId ?? correlation.externalMessageId,
+      role: input.role,
+      parts: input.parts,
+      metadata: {
+        ...input.metadata,
+        externalMessageId: input.externalMessageId ?? correlation.externalMessageId,
+        streamSource: "local-transport",
+      },
     })),
+  }
+  return {
+    getMessageCorrelationService: vi.fn(() => service),
     resetMessageCorrelationService: vi.fn(),
   }
 })
@@ -76,6 +77,7 @@ vi.mock("@/features/conversation/runtime/runtime-session-store", () => {
             status: "idle",
             queue: [],
             currentTurnId: null,
+            streamingMessageId: null,
           })
         }
         return sessions.get(id)
@@ -92,6 +94,10 @@ vi.mock("@/features/conversation/runtime/runtime-session-store", () => {
       getCurrentTurnId: vi.fn((id) => {
         const session = sessions.get(id)
         return session?.currentTurnId || null
+      }),
+      setStreamingMessageId: vi.fn((id, messageId) => {
+        const session = sessions.get(id)
+        if (session) session.streamingMessageId = messageId
       }),
       addQueueItem: vi.fn((id, item) => {
         const session = sessions.get(id)
@@ -133,13 +139,24 @@ import {
   resetRuntimeSessionStore,
 } from "@/features/conversation/runtime/runtime-session-store"
 import { getAdapterRegistry } from "@/features/conversation/runtime/runtime-adapter"
+import { getMessageCorrelationService } from "@/features/conversation/runtime/message-correlation-service"
 import { loadingConversationsAtom } from "@/features/agents/atoms"
+import { useStreamingStatusStore } from "@/features/agents/stores/streaming-status-store"
 import { appStore } from "@/lib/jotai-store"
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((resolvePromise) => {
+    resolve = resolvePromise
+  })
+  return { promise, resolve }
+}
 
 describe("TurnOrchestrator", () => {
   beforeEach(() => {
     resetTurnOrchestrator()
     resetRuntimeSessionStore()
+    useStreamingStatusStore.getState().clearAllStatuses()
     appStore.set(loadingConversationsAtom, new Map())
     vi.resetAllMocks()
   })
@@ -201,6 +218,170 @@ describe("TurnOrchestrator", () => {
 
       // Should accept interrupt flag
       expect(ticket).toBeDefined()
+    })
+
+    it("publishes streaming before runtime resolution finishes", async () => {
+      const runtime = deferred<{
+        canStart: boolean
+        shouldQueue: boolean
+        reason: null
+      }>()
+      const { getAgentRuntimeResolver } = await import(
+        "@/features/conversation/runtime/agent-runtime-resolver"
+      )
+      vi.mocked(getAgentRuntimeResolver).mockReturnValue({
+        resolve: vi.fn(() => runtime.promise),
+      } as any)
+
+      const conversationId = "conv-runtime-wait"
+      const sending = getTurnOrchestrator().send({
+        conversation: { conversationId, chatId: "chat-runtime-wait" },
+        parts: [{ type: "text", text: "Hello" }],
+      })
+
+      await vi.waitFor(() => {
+        expect(getRuntimeSessionStore().getSession(conversationId)?.status).toBe(
+          "streaming",
+        )
+      })
+      expect(
+        useStreamingStatusStore.getState().getStatus(conversationId),
+      ).toBe("submitted")
+
+      runtime.resolve({ canStart: true, shouldQueue: false, reason: null })
+      await sending
+    })
+
+    it("ignores the adapter's stale ready state while message correlation is pending", async () => {
+      const correlation = deferred<{
+        externalMessageId: string
+        metadata: Record<string, unknown>
+        transportOverrides: { externalMessageId: string }
+      }>()
+      const correlationService = getMessageCorrelationService()
+      vi.mocked(correlationService.createCorrelation).mockReturnValueOnce(
+        correlation.promise,
+      )
+      vi.mocked(getAdapterRegistry).mockReturnValue({
+        get: vi.fn(() => ({
+          sendMessage: vi.fn(async () => undefined),
+          subscribe: vi.fn((listener) => {
+            listener({
+              status: "ready",
+              isStreaming: false,
+              streamingMessageId: null,
+            })
+            return () => {}
+          }),
+        })),
+      } as any)
+
+      const conversationId = "conv-correlation-wait"
+      const sending = getTurnOrchestrator().send({
+        conversation: { conversationId, chatId: "chat-correlation-wait" },
+        parts: [{ type: "text", text: "Hello" }],
+      })
+
+      await vi.waitFor(() => {
+        expect(correlationService.createCorrelation).toHaveBeenCalledTimes(1)
+      })
+      const session = getRuntimeSessionStore().getSession(conversationId)
+      expect(session?.status).toBe("streaming")
+      expect(session?.currentTurnId).not.toBeNull()
+      expect(
+        useStreamingStatusStore.getState().getStatus(conversationId),
+      ).toBe("submitted")
+
+      correlation.resolve({
+        externalMessageId: "msg_correlation_wait",
+        metadata: { externalMessageId: "msg_correlation_wait" },
+        transportOverrides: { externalMessageId: "msg_correlation_wait" },
+      })
+      await sending
+    })
+
+    it("keeps streaming while the adapter has not observed an active turn yet", async () => {
+      const send = deferred<void>()
+      let listener: ((state: {
+        status: "ready" | "streaming"
+        isStreaming: boolean
+        streamingMessageId: string | null
+      }) => void) | undefined
+      vi.mocked(getAdapterRegistry).mockReturnValue({
+        get: vi.fn(() => ({
+          sendMessage: vi.fn(() => send.promise),
+          subscribe: vi.fn((nextListener) => {
+            listener = nextListener
+            return () => {}
+          }),
+        })),
+      } as any)
+
+      const conversationId = "conv-adapter-preparing"
+      const sending = getTurnOrchestrator().send({
+        conversation: { conversationId, chatId: "chat-adapter-preparing" },
+        parts: [{ type: "text", text: "Hello" }],
+      })
+      await sending
+      await vi.waitFor(() => expect(listener).toBeDefined())
+
+      // The adapter can still report its pre-send snapshot while it prepares
+      // the optimistic message. That is not a terminal event for this turn.
+      listener?.({
+        status: "ready",
+        isStreaming: false,
+        streamingMessageId: null,
+      })
+
+      const session = getRuntimeSessionStore().getSession(conversationId)
+      expect(session?.status).toBe("streaming")
+      expect(session?.currentTurnId).not.toBeNull()
+
+      send.resolve()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    it("accepts an adapter terminal state after the adapter has streamed", async () => {
+      const send = deferred<void>()
+      let listener: ((state: {
+        status: "ready" | "streaming"
+        isStreaming: boolean
+        streamingMessageId: string | null
+      }) => void) | undefined
+      vi.mocked(getAdapterRegistry).mockReturnValue({
+        get: vi.fn(() => ({
+          sendMessage: vi.fn(() => send.promise),
+          subscribe: vi.fn((nextListener) => {
+            listener = nextListener
+            return () => {}
+          }),
+        })),
+      } as any)
+
+      const conversationId = "conv-adapter-terminal"
+      const sending = getTurnOrchestrator().send({
+        conversation: { conversationId, chatId: "chat-adapter-terminal" },
+        parts: [{ type: "text", text: "Hello" }],
+      })
+      await vi.waitFor(() => expect(listener).toBeDefined())
+
+      listener?.({
+        status: "streaming",
+        isStreaming: true,
+        streamingMessageId: "assistant-1",
+      })
+      listener?.({
+        status: "ready",
+        isStreaming: false,
+        streamingMessageId: null,
+      })
+
+      const session = getRuntimeSessionStore().getSession(conversationId)
+      expect(session?.status).toBe("ready")
+      expect(session?.currentTurnId).toBeNull()
+
+      send.resolve()
+      await sending
     })
 
     it("keeps the sidebar loading marker until the adapter send settles", async () => {
@@ -309,8 +490,7 @@ describe("TurnOrchestrator", () => {
   })
 
   describe("Queue Management", () => {
-    it("should enqueue when agent cannot start", async () => {
-      // Mock agent that cannot start
+    it("dispatches when the runtime check cannot confirm startability", async () => {
       const { getAgentRuntimeResolver } = await import(
         "@/features/conversation/runtime/agent-runtime-resolver"
       )
@@ -323,20 +503,21 @@ describe("TurnOrchestrator", () => {
           })
         ),
       } as any)
+      const sendMessage = vi.fn(async () => undefined)
+      vi.mocked(getAdapterRegistry).mockReturnValue({
+        get: vi.fn(() => ({ sendMessage, subscribe: vi.fn(() => () => {}) })),
+      } as any)
 
-      const orchestrator = getTurnOrchestrator()
-      const input = {
+      const ticket = await getTurnOrchestrator().send({
         conversation: { conversationId: "conv-1" },
         parts: [{ type: "text", text: "Hello" }],
-      }
+      })
 
-      const ticket = await orchestrator.send(input)
-
-      expect(ticket.queued).toBe(true)
-      expect(ticket.queueItemId).toBeDefined()
+      expect(ticket.queued).toBe(false)
+      expect(sendMessage).toHaveBeenCalledTimes(1)
     })
 
-    it("should enqueue when forceSend is true", async () => {
+    it("dispatches a force-send when the runtime check cannot confirm startability", async () => {
       const { getAgentRuntimeResolver } = await import(
         "@/features/conversation/runtime/agent-runtime-resolver"
       )
@@ -349,42 +530,35 @@ describe("TurnOrchestrator", () => {
           })
         ),
       } as any)
+      const sendMessage = vi.fn(async () => undefined)
+      vi.mocked(getAdapterRegistry).mockReturnValue({
+        get: vi.fn(() => ({ sendMessage, subscribe: vi.fn(() => () => {}) })),
+      } as any)
 
-      const orchestrator = getTurnOrchestrator()
-      const input = {
+      const ticket = await getTurnOrchestrator().send({
         conversation: { conversationId: "conv-1" },
         parts: [{ type: "text", text: "Hello" }],
         forceSend: true,
-      }
+      })
 
-      const ticket = await orchestrator.send(input)
-
-      expect(ticket.queued).toBe(true)
+      expect(ticket.queued).toBe(false)
+      expect(sendMessage).toHaveBeenCalledTimes(1)
     })
 
-    it("should throw when agent cannot start and shouldQueue is false", async () => {
-      const { getAgentRuntimeResolver } = await import(
-        "@/features/conversation/runtime/agent-runtime-resolver"
-      )
-      vi.mocked(getAgentRuntimeResolver).mockReturnValue({
-        resolve: vi.fn(() =>
-          Promise.resolve({
-            canStart: false,
-            shouldQueue: false,
-            reason: "Agent unavailable",
-          })
-        ),
-      } as any)
+    it("enqueues while another turn is streaming", async () => {
+      const sessionStore = getRuntimeSessionStore()
+      sessionStore.ensureSession("conv-1")
+      sessionStore.setStatus("conv-1", "streaming")
+      sessionStore.setCurrentTurnId("conv-1", "turn-existing")
 
-      const orchestrator = getTurnOrchestrator()
-      const input = {
+      const ticket = await getTurnOrchestrator().send({
         conversation: { conversationId: "conv-1" },
-        parts: [{ type: "text", text: "Hello" }],
-      }
+        parts: [{ type: "text", text: "Queued" }],
+      })
 
-      await expect(orchestrator.send(input)).rejects.toThrow(
-        "Cannot send message"
-      )
+      expect(ticket.queued).toBe(true)
+      expect(ticket.queueItemId).toBeDefined()
+      expect(sessionStore.getSession("conv-1")?.queue).toHaveLength(1)
     })
   })
 
@@ -452,26 +626,15 @@ describe("TurnOrchestrator", () => {
     })
 
     it("should generate queue item with correct format when queued", async () => {
-      const { getAgentRuntimeResolver } = await import(
-        "@/features/conversation/runtime/agent-runtime-resolver"
-      )
-      vi.mocked(getAgentRuntimeResolver).mockReturnValue({
-        resolve: vi.fn(() =>
-          Promise.resolve({
-            canStart: false,
-            shouldQueue: true,
-            reason: "Busy",
-          })
-        ),
-      } as any)
+      const sessionStore = getRuntimeSessionStore()
+      sessionStore.ensureSession("conv-1")
+      sessionStore.setStatus("conv-1", "streaming")
+      sessionStore.setCurrentTurnId("conv-1", "turn-existing")
 
-      const orchestrator = getTurnOrchestrator()
-      const input = {
+      const ticket = await getTurnOrchestrator().send({
         conversation: { conversationId: "conv-1" },
         parts: [{ type: "text", text: "Hello" }],
-      }
-
-      const ticket = await orchestrator.send(input)
+      })
 
       expect(ticket.queueItemId).toMatch(/^queue_/)
     })

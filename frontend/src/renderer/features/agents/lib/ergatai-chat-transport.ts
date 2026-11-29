@@ -140,6 +140,22 @@ const STREAM_READY_TIMEOUT_MS = 2_000
  */
 const TURN_START_GRACE_MS = 10_000
 
+/**
+ * How long we wait for a promised delivery redelivery before declaring the
+ * pipeline stalled. Retry events are at most 30s apart, so a long silence after
+ * `next_retry_at_ms` can only mean the redelivery (and its terminal `cancelled`
+ * event) was lost.
+ */
+const RETRY_STALL_GRACE_MS = 90_000
+const RETRY_STALL_MIN_WAIT_MS = 120_000
+
+function retryDeliveryErrorText(message: string | undefined): string {
+  const detail = message?.trim()
+  return detail
+    ? i18n.t("retry.deliveryFailedWithDetail", { detail })
+    : i18n.t("retry.deliveryFailed")
+}
+
 function parseStreamedToolInput(value: string | undefined): Record<string, unknown> | null {
   if (!value) return null
 
@@ -436,6 +452,7 @@ export class ErgataiChatTransport implements ChatTransport<UIMessage> {
     let finished = false
     let detachAbortListener: (() => void) | undefined
     let turnStartFallback: ReturnType<typeof setTimeout> | undefined
+    let retryWatchdog: ReturnType<typeof setTimeout> | undefined
     let activeBlock: "text" | "reasoning" | null = null
     // Set once the backend announces the new turn on this stream. A previous
     // turn's terminal event can still be in flight when the user sends the next
@@ -443,6 +460,15 @@ export class ErgataiChatTransport implements ChatTransport<UIMessage> {
     // used to close the new stream before its prompt was even delivered, so the
     // reply never appeared.
     let turnStarted = false
+    // Distinguishes a real backend `turn_started` marker from the legacy
+    // fallback below, which sets `turnStarted` merely to allow terminal
+    // handling. Delivery-retry termination must only be suppressed when a real
+    // turn actually started.
+    let sawTurnStart = false
+    // Backend prompt id for the message this stream belongs to. Delivery retry
+    // events carry the same id in `message_id`, so unrelated retries in the
+    // same conversation cannot terminate this turn by mistake.
+    let knownPromptId: string | undefined
     let pendingTerminalEvent: AgentOutputEvent | undefined
     let subscription: Unsubscribable | null = null
     const toolCallInputs = new Map<string, string>()
@@ -478,6 +504,10 @@ export class ErgataiChatTransport implements ChatTransport<UIMessage> {
             if (turnStartFallback) {
               clearTimeout(turnStartFallback)
               turnStartFallback = undefined
+            }
+            if (retryWatchdog) {
+              clearTimeout(retryWatchdog)
+              retryWatchdog = undefined
             }
             pendingTerminalEvent = undefined
             // Unblock prompt startup if the stream closed while we were waiting
@@ -532,6 +562,36 @@ export class ErgataiChatTransport implements ChatTransport<UIMessage> {
           streamReadyPromise = new Promise<void>((resolve) => {
             notifyStreamReady = resolve
           })
+
+          const clearRetryWatchdog = () => {
+            if (retryWatchdog) {
+              clearTimeout(retryWatchdog)
+              retryWatchdog = undefined
+            }
+          }
+
+          // A retry event promises that the backend will redeliver the prompt
+          // after `delay_ms`. If that redelivery (and its eventual terminal
+          // `turn_started`/`done`/`error`/`cancelled`) never arrives, the local
+          // stream would stay open forever and the chat would remain pinned in
+          // the "streaming" state, blocking every later message. Re-arm the
+          // watchdog on every retry event and fail the stream once the promise
+          // is clearly broken.
+          const armRetryWatchdog = (delayMs: number) => {
+            clearRetryWatchdog()
+            const delay = Number.isFinite(delayMs) ? Math.max(0, delayMs) : 0
+            const waitMs = Math.max(RETRY_STALL_MIN_WAIT_MS, delay + RETRY_STALL_GRACE_MS)
+            retryWatchdog = setTimeout(() => {
+              retryWatchdog = undefined
+              if (finished || sawTurnStart) return
+              appStore.set(agentStatusLineAtomFamily(conversationId), null)
+              close([
+                { type: "error", errorText: i18n.t("retry.deliveryStalled") },
+                { type: "finish" },
+              ])
+            }, waitMs)
+          }
+
           subscription = trpcClient.ergatai.subscribeAgentStream.subscribe(
             {
               agentId,
@@ -548,6 +608,36 @@ export class ErgataiChatTransport implements ChatTransport<UIMessage> {
                   ...(event.type === "error" ? { event } : {}),
                 })
                 if (finished) {
+                  return
+                }
+
+                // Delivery retries are the only signal when a prompt never
+                // reaches the agent: NATS keeps retrying instead of producing a
+                // turn. The runtime surface renders the counter, but this local
+                // stream must also terminate when the retry stops; otherwise
+                // the chat stays in the "streaming" state forever and every
+                // later message is queued behind a prompt that will never run.
+                if (event.type === "retry") {
+                  // Ignore retries that belong to a different message in this
+                  // conversation once we know our own prompt id.
+                  const belongsToThisSend =
+                    !knownPromptId ||
+                    !event.message_id ||
+                    event.message_id === knownPromptId
+                  if (event.cancelled) {
+                    clearRetryWatchdog()
+                    if (belongsToThisSend && !sawTurnStart) {
+                      appStore.set(agentStatusLineAtomFamily(conversationId), null)
+                      close([
+                        { type: "error", errorText: retryDeliveryErrorText(event.message) },
+                        { type: "finish" },
+                      ])
+                    }
+                    return
+                  }
+                  if (belongsToThisSend) {
+                    armRetryWatchdog(event.delay_ms)
+                  }
                   return
                 }
 
@@ -643,6 +733,8 @@ export class ErgataiChatTransport implements ChatTransport<UIMessage> {
                 // runtime store can merge it with runtime and canonical data.
                 if (event.type === "turn_started") {
                   turnStarted = true
+                  sawTurnStart = true
+                  clearRetryWatchdog()
                   // A terminal event seen before this marker belongs to the
                   // previous turn and must not close the newly announced one.
                   pendingTerminalEvent = undefined
@@ -1080,6 +1172,11 @@ export class ErgataiChatTransport implements ChatTransport<UIMessage> {
                 clientRequestId,
                 interrupt,  // Phase 19: Pass interrupt flag to backend
               })
+              // Bind later delivery-retry events to this specific prompt so an
+              // unrelated retry in the same conversation cannot close us.
+              if (typeof promptResult?.prompt_id === "string") {
+                knownPromptId = promptResult.prompt_id
+              }
               if (
                 promptResult?.new_agent_id &&
                 promptResult.new_agent_id !== effectiveAgentId
@@ -1110,6 +1207,10 @@ export class ErgataiChatTransport implements ChatTransport<UIMessage> {
               turnStartFallback = setTimeout(() => {
                 turnStartFallback = undefined
                 if (finished || turnStarted) return
+                // If a delivery retry is in flight, let the retry watchdog (which
+                // knows how to surface the stalled error) own the terminal
+                // decision instead of closing the stream here.
+                if (retryWatchdog) return
                 console.warn(
                   "[ErgataiChatTransport] No turn_started received; enabling terminal handling",
                   { agentId: effectiveAgentId, conversationId: effectiveConversationId },
@@ -1119,6 +1220,9 @@ export class ErgataiChatTransport implements ChatTransport<UIMessage> {
                 pendingTerminalEvent = undefined
                 if (terminalEvent) {
                   applyTerminalEvent(terminalEvent, effectiveConversationId)
+                } else {
+                  appStore.set(agentStatusLineAtomFamily(effectiveConversationId), null)
+                  close([{ type: "finish" }])
                 }
               }, TURN_START_GRACE_MS)
             }

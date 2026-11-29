@@ -721,6 +721,11 @@ async fn async_main(args: Args) -> Result<()> {
             ergatai_api::context::init_app_context(app_context);
             tracing::info!("✅ AppContext initialized");
 
+            // Turn unresolved file-lock conflicts into a readable status line
+            // in the affected conversation (uses profile display names, never
+            // raw agent/conversation ids).
+            ergatai_api::lock_conflict_notice::install();
+
             // Initialize global accumulator registry and persistence callback
             ergatai_runtime::set_global_accumulator_registry(accumulator_registry);
             let persist_callback: ergatai_runtime::PersistCallback = Box::new(

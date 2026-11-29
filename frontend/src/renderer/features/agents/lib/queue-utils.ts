@@ -27,6 +27,7 @@ export interface QueuedFile {
   isLoading?: boolean
   preview?: string
   base64Data?: string // base64 encoded data for API
+  path?: string // Local file path (path-only reference)
 }
 
 // Text context selected from assistant messages
@@ -157,6 +158,7 @@ export function toQueuedFile(file: UploadedFile): QueuedFile {
     mediaType: file.type,
     size: file.size,
     base64Data: file.base64Data,
+    path: file.path,
   }
 }
 

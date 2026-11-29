@@ -19,6 +19,36 @@ import { ChatMarkdownRenderer } from "../../../components/chat-markdown-renderer
 import { ChatErrorCard } from "../ui/chat-error-card"
 import { chatErrorFromPart } from "../../../../shared/chat-error"
 
+function PendingTurnPlanning() {
+  return (
+    <div className="mt-4" data-testid="pending-turn-planning">
+      <AgentToolCall
+        icon={AgentToolRegistry["tool-planning"]?.icon}
+        title={AgentToolRegistry["tool-planning"]?.title({}) || "Planning..."}
+        isPending={true}
+        isError={false}
+      />
+    </div>
+  )
+}
+
+function shouldShowPendingTurnPlanning(
+  messages: UIMessage<unknown>[],
+  status: string,
+  sandboxSetupStatus: "cloning" | "ready" | "error",
+): boolean {
+  const lastMessageRole = messages[messages.length - 1]?.role as string | undefined
+  const hasOptimisticUserMessage =
+    lastMessageRole === "user" || lastMessageRole === "agent"
+  // Render immediately for a new chat's first turn: don't wait for the
+  // runtime/SSE signals to arrive before showing the loading animation.
+  return (
+    (status === "submitted" || status === "streaming") &&
+    sandboxSetupStatus === "ready" &&
+    !hasOptimisticUserMessage
+  )
+}
+
 interface ChatMessagesRendererProps {
   messages: UIMessage<unknown>[]
   status: string
@@ -52,7 +82,7 @@ interface ChatMessagesRendererProps {
 
 export const ChatMessagesRenderer = memo(function ChatMessagesRenderer({
   messages,
-  status: _status,
+  status,
   conversationId,
   chatId,
   isActive: _isActive = true,
@@ -103,6 +133,12 @@ export const ChatMessagesRenderer = memo(function ChatMessagesRenderer({
   const containerClassName =
     className ?? "w-full flex-1 overflow-x-hidden overflow-y-auto px-3 pt-3 select-text"
 
+  const pendingPlanning = shouldShowPendingTurnPlanning(
+    messages,
+    status,
+    sandboxSetupStatus,
+  ) ? <PendingTurnPlanning /> : null
+
   if (errorState) {
     return (
       <div
@@ -131,7 +167,9 @@ export const ChatMessagesRenderer = memo(function ChatMessagesRenderer({
         ref={setContainerRef}
         className={containerClassName}
       >
-        {emptyState === undefined ? (
+        {pendingPlanning ? (
+          pendingPlanning
+        ) : emptyState === undefined ? (
           <div className="flex flex-col items-center justify-center">
             <div className="mb-4 text-muted-foreground/60">
               <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
@@ -212,6 +250,7 @@ export const ChatMessagesRenderer = memo(function ChatMessagesRenderer({
               </div>
             )
           })}
+          {pendingPlanning}
           {footer}
         </div>
       </div>
@@ -246,7 +285,7 @@ export const ChatMessagesRenderer = memo(function ChatMessagesRenderer({
           toolRegistry={AgentToolRegistry}
           onRollback={onRollback}
           onFork={onFork}
-          footer={footer}
+          footer={pendingPlanning ? <>{pendingPlanning}{footer}</> : footer}
           suppressErrorCards={suppressErrorCards}
         />
       </div>

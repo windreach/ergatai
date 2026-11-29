@@ -57,7 +57,10 @@
   "retry": {
     "autoRetrying": "Automatically retrying {{attempt}}/{{max}}",
     "retryIn": "· retrying in {{seconds}}s",
-    "retrying": "· retrying…"
+    "retrying": "· retrying…",
+    "deliveryFailed": "Message delivery failed after automatic retries",
+    "deliveryFailedWithDetail": "Message delivery failed: {{detail}}",
+    "deliveryStalled": "Automatic retry did not resume. Please try again."
   },
   "mock": {
     "currentTask": "Current task",

@@ -37,6 +37,7 @@ import {
   loadingConversationsAtom,
   setLoading,
 } from "../../agents/public/loading"
+import { useStreamingStatusStore } from "../../agents/stores/streaming-status-store"
 import { appStore } from "../../../lib/jotai-store"
 
 // ============================================================================
@@ -87,6 +88,9 @@ class TurnOrchestratorImpl implements TurnOrchestrator {
    * finishes after its conversation tab was unmounted still clears the marker.
    */
   private loadingUnsubscribes = new Map<string, () => void>()
+
+  /** Queue items currently being dispatched, so no item is sent twice. */
+  private inFlightQueueItems = new Set<string>()
 
   private setLoadingMarker = (fn: (prev: Map<string, string>) => Map<string, string>) => {
     appStore.set(loadingConversationsAtom, fn(appStore.get(loadingConversationsAtom)))
@@ -170,23 +174,8 @@ class TurnOrchestratorImpl implements TurnOrchestrator {
       // Step 1: Resolve conversation
       const conversation = await getConversationResolver().resolve(input.conversation)
 
-      // Step 2: Resolve agent runtime
-      const runtime = await getAgentRuntimeResolver().resolve(conversation)
-
-      // Step 3: Ensure session exists and check streaming status
+      // Step 2: Ensure session exists and check streaming status
       const session = sessionStore.ensureSession(conversationId)
-
-      // Every locally submitted message gets one correlation identity before it
-      // can be queued or streamed. Adapters use this same ID for the optimistic
-      // UI copy; the backend stores it as externalMessageId on the canonical copy.
-      const messageCorrelation = await getMessageCorrelationService().createCorrelation()
-      input = {
-        ...input,
-        transportOverrides: {
-          ...input.transportOverrides,
-          ...messageCorrelation.transportOverrides,
-        },
-      }
 
       // CRITICAL: Check if already streaming
       let interruptQueueItemId: string | undefined
@@ -220,13 +209,30 @@ class TurnOrchestratorImpl implements TurnOrchestrator {
         }
       }
 
+      // Publish the streaming/loading state NOW, before resolving the agent
+      // runtime (which may be slow), so the UI can enter its loading
+      // animation immediately instead of showing a blank wait.
+      const ticketId = generateTicketId()
+      const turnId = `turn_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`
+      this.trackLoading(conversationId, input.conversation.chatId)
+      sessionStore.setStatus(conversationId, "streaming")
+      sessionStore.setCurrentTurnId(conversationId, turnId)
+      // Mirror the streaming state into the legacy store immediately so
+      // message-level loading indicators update without waiting.
+      useStreamingStatusStore.getState().setStatus(conversationId, "submitted")
+
+      // Step 2: Resolve agent runtime
+      const runtime = await getAgentRuntimeResolver().resolve(conversation)
+
       // Step 4: Check if can send or should queue
       if (!runtime.canStart) {
-        if (input.forceSend || runtime.shouldQueue) {
-          return await this.enqueue(input, conversation)
-        }
-
-        throw new Error(i18n.t("Cannot send message: {{reason}}", { reason: runtime.reason ?? i18n.t("agent not ready") }))
+        // The startability check is advisory: the backend auto-resumes suspended
+        // agents on dispatch. Parking the message here left it in a queue that
+        // nothing drains, so dispatch and let the adapter report a real failure.
+        console.warn("[TurnOrchestrator] Agent not reported startable; dispatching anyway", {
+          conversationId,
+          reason: runtime.reason,
+        })
       }
 
       // Step 5: Get adapter for this conversation
@@ -240,8 +246,33 @@ class TurnOrchestratorImpl implements TurnOrchestrator {
 
       // Step 6: Subscribe to adapter state changes (if supported)
       // This allows service to track external turns (e.g., agent-to-agent messages)
+      // While message correlation is pending, ignore adapter state updates
+      // (including a stale "ready") so the optimistic streaming state is
+      // preserved until the turn is actually dispatched.
+      let messageCorrelationPending = true
+      // Track whether the adapter has reported an active (streaming) turn.
+      // A terminal (ready/completed) event that arrives before the adapter has
+      // ever reported streaming is a pre-send snapshot and must not tear down
+      // the optimistic streaming state.
+      let adapterHasObservedStreaming = false
+
       if (adapter.subscribe) {
         unsubscribeFromAdapter = adapter.subscribe((state) => {
+          if (messageCorrelationPending) return
+
+          // Ignore a terminal event that arrives before the adapter has observed
+          // an active streaming turn (pre-send snapshot).
+          if (
+            (state.status === "ready" || state.status === "completed") &&
+            !adapterHasObservedStreaming
+          ) {
+            return
+          }
+
+          if (state.status === "streaming" || state.isStreaming) {
+            adapterHasObservedStreaming = true
+          }
+
           // Synchronize adapter state with session store
           const currentTurnId = sessionStore.getCurrentTurnId(conversationId)
 
@@ -263,16 +294,20 @@ class TurnOrchestratorImpl implements TurnOrchestrator {
         })
       }
 
-      // Step 7: Create ticket and update state
-      const ticketId = generateTicketId()
-      const turnId = `turn_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`
-
-      // Mark the sidebar indicator before the first stream event reaches the
-      // mounted conversation component. This keeps background conversations
-      // observable even when their tab is not selected.
-      this.trackLoading(conversationId, input.conversation.chatId)
-      sessionStore.setStatus(conversationId, "streaming")
-      sessionStore.setCurrentTurnId(conversationId, turnId)
+      // Every locally submitted message gets one correlation identity before it
+      // can be queued or streamed. Adapters use this same ID for the optimistic
+      // UI copy; the backend stores it as externalMessageId on the canonical copy.
+      // Allocated AFTER the streaming status is published so the UI can enter
+      // its loading/streaming state without waiting on this round trip.
+      const messageCorrelation = await getMessageCorrelationService().createCorrelation()
+      messageCorrelationPending = false
+      input = {
+        ...input,
+        transportOverrides: {
+          ...input.transportOverrides,
+          ...messageCorrelation.transportOverrides,
+        },
+      }
 
       // Step 8: Send message via adapter (fire and forget)
       // The adapter will handle the stream and update UI state
@@ -294,6 +329,7 @@ class TurnOrchestratorImpl implements TurnOrchestrator {
             // Stream completed successfully
             sessionStore.setStatus(conversationId, "completed")
             sessionStore.setCurrentTurnId(conversationId, null)
+            useStreamingStatusStore.getState().setStatus(conversationId, "ready")
             this.clearLoadingMarker(conversationId)
             // Remove interrupt queue item if present (defense-in-depth: message_inserted
             // event should have removed it, but this handles lost events)
@@ -313,6 +349,7 @@ class TurnOrchestratorImpl implements TurnOrchestrator {
 
           // Use shared error handler
           this.handleSendError(conversationId, error, turnId)
+          useStreamingStatusStore.getState().setStatus(conversationId, "ready")
           this.clearLoadingMarker(conversationId)
           // Remove interrupt queue item if present (failed send should not leave stale queue item)
           if (interruptQueueItemId) {
@@ -346,6 +383,7 @@ class TurnOrchestratorImpl implements TurnOrchestrator {
 
       // Use shared error handler
       this.handleSendError(conversationId, error)
+      useStreamingStatusStore.getState().setStatus(conversationId, "ready")
       this.clearLoadingMarker(conversationId)
 
       throw error
@@ -372,6 +410,12 @@ class TurnOrchestratorImpl implements TurnOrchestrator {
       throw new Error(i18n.t("Queue item not found: {{id}}", { id: itemId }))
     }
 
+    // A duplicate dispatch (e.g. a manual send racing an automatic drain) is a no-op.
+    if (this.inFlightQueueItems.has(itemId)) {
+      return { ticketId: generateTicketId(), conversationId, queued: true, queueItemId: itemId }
+    }
+    this.inFlightQueueItems.add(itemId)
+
     // Fix: Try to send first, only remove from queue if successful
     // This prevents data loss if send() fails
     try {
@@ -387,6 +431,8 @@ class TurnOrchestratorImpl implements TurnOrchestrator {
         error: error instanceof Error ? error.message : "Unknown error",
       }))
       throw error
+    } finally {
+      this.inFlightQueueItems.delete(itemId)
     }
   }
 
@@ -447,11 +493,14 @@ class TurnOrchestratorImpl implements TurnOrchestrator {
       return
     }
 
-    // Get the first pending item
-    const nextItem = session.queue.find((item) => item.status === "pending")
+    // Get the first pending item that is not already being dispatched
+    const nextItem = session.queue.find(
+      (item) => item.status === "pending" && !this.inFlightQueueItems.has(item.id),
+    )
     if (!nextItem) {
       return
     }
+    this.inFlightQueueItems.add(nextItem.id)
 
     // Fix: Don't remove from queue before sending.
     // send() can internally call enqueue() which creates a NEW item with a NEW ID.
@@ -479,6 +528,8 @@ class TurnOrchestratorImpl implements TurnOrchestrator {
         status: "pending" as const,
         error: error instanceof Error ? error.message : "Unknown error",
       }))
+    } finally {
+      this.inFlightQueueItems.delete(nextItem.id)
     }
   }
 }

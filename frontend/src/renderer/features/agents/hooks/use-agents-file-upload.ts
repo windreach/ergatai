@@ -19,6 +19,7 @@ export interface UploadedFile {
   filename: string
   url: string
   base64Data?: string // base64 encoded data for API
+  path?: string // Local file path (when available) for path-only references
   isLoading: boolean
   size?: number
   type?: string
@@ -91,12 +92,21 @@ export function useAgentsFileUpload() {
     // react-doctor-disable-next-line server-sequential-independent-await
     const newFiles: UploadedFile[] = await Promise.all(
       otherFiles.map(async (file) => {
+        const localPath =
+          (window as any).webUtils?.getPathForFile?.(file) ||
+          (file as File & { path?: string }).path
+
         let base64Data: string | undefined
-        try {
-          base64Data = await blobToBase64(file)
-        } catch (err) {
-          console.error("[useAgentsFileUpload] Failed to convert file to base64:", err)
-          toast.error(i18n.t("Failed to process file \"{{name}}\"", { name: file.name }))
+        // Prefer a local path reference over embedding base64 content, so
+        // large files do not bloat the message body / SSE stream.
+        const shouldEmbed = !localPath && file.size <= 100 * 1024
+        if (shouldEmbed) {
+          try {
+            base64Data = await blobToBase64(file)
+          } catch (err) {
+            console.error("[useAgentsFileUpload] Failed to convert file to base64:", err)
+            toast.error(i18n.t("Failed to process file \"{{name}}\"", { name: file.name }))
+          }
         }
         // react-doctor-disable-next-line no-create-object-url-without-revoke
         const url = URL.createObjectURL(file)
@@ -106,6 +116,7 @@ export function useAgentsFileUpload() {
           filename: file.name,
           url,
           base64Data,
+          path: localPath,
           isLoading: false,
           size: file.size,
           type: file.type,

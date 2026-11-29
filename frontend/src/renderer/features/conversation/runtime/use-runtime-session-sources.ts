@@ -1,4 +1,4 @@
-import { useEffect } from "react"
+import { useLayoutEffect } from "react"
 
 import { getRuntimeSessionStore } from "./runtime-session-store"
 import type { Message } from "../../agents"
@@ -26,7 +26,7 @@ export function useRuntimeSessionSources({
 
   // Single effect handles all source updates to minimize re-renders.
   // Each source is only updated when its reference changes.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!conversationId) return
 
     sessionStore.ensureSession(conversationId)

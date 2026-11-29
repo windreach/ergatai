@@ -67,7 +67,7 @@ describe("Conversation Runtime - Stream Resumption", () => {
       const convId = getTestConversationId()
 
       // Simulate previous session persisted sequence 50
-      localStorage.setItem(`ergatai:runtime:sequence:${convId}`, "50")
+      localStorage.setItem(`ergatai:runtime-stream:sequence:${convId}`, "50")
 
       const listener = vi.fn()
       subscribeConversationRuntime(convId, listener)
@@ -76,8 +76,13 @@ describe("Conversation Runtime - Stream Resumption", () => {
       const initialState = getConversationRuntimeState(convId)
       expect(initialState?.lastSequence).toBe(50)
 
-      // Simulate reconnection with new snapshot starting from sequence 51
+      // The first connection after a reload must use the restored cursor even
+      // though the in-memory epoch has not been received yet.
       const subscribeCall = mocks.subscribe.mock.calls[0]
+      expect(subscribeCall[0]).toEqual({
+        conversationId: convId,
+        afterSequence: 50,
+      })
       const options = subscribeCall[1]
 
       options.onData({
@@ -117,7 +122,7 @@ describe("Conversation Runtime - Stream Resumption", () => {
       expect(state?.events[1]?.sequence).toBe(52)
 
       // Verify persistence updated
-      const stored = localStorage.getItem(`ergatai:runtime:sequence:${convId}`)
+      const stored = localStorage.getItem(`ergatai:runtime-stream:sequence:${convId}`)
       expect(stored).toBe("52")
     })
 
@@ -514,7 +519,7 @@ describe("Conversation Runtime - Stream Resumption", () => {
   describe("Persistence during resumption", () => {
     it("should persist sequence after each event during resumption", () => {
       const convId = getTestConversationId()
-      localStorage.setItem(`ergatai:runtime:sequence:${convId}`, "10")
+      localStorage.setItem(`ergatai:runtime-stream:sequence:${convId}`, "10")
 
       const listener = vi.fn()
       subscribeConversationRuntime(convId, listener)
@@ -537,7 +542,7 @@ describe("Conversation Runtime - Stream Resumption", () => {
 
         // Verify persistence after each event
         const stored = localStorage.getItem(
-          `ergatai:runtime:sequence:${convId}`
+          `ergatai:runtime-stream:sequence:${convId}`
         )
         expect(stored).toBe(String(i))
       }
@@ -545,7 +550,7 @@ describe("Conversation Runtime - Stream Resumption", () => {
 
     it("should persist sequence after snapshot during resumption", () => {
       const convId = getTestConversationId()
-      localStorage.setItem(`ergatai:runtime:sequence:${convId}`, "20")
+      localStorage.setItem(`ergatai:runtime-stream:sequence:${convId}`, "20")
 
       const listener = vi.fn()
       subscribeConversationRuntime(convId, listener)
@@ -569,15 +574,51 @@ describe("Conversation Runtime - Stream Resumption", () => {
       })
 
       // Verify persistence updated to snapshot's lastSequence
-      const stored = localStorage.getItem(`ergatai:runtime:sequence:${convId}`)
+      const stored = localStorage.getItem(`ergatai:runtime-stream:sequence:${convId}`)
       expect(stored).toBe("30")
+    })
+
+    it("retains a completed cursor for incremental reopen", () => {
+      const convId = getTestConversationId()
+      const streamKey = `ergatai:runtime-stream:sequence:${convId}`
+      localStorage.setItem(streamKey, "40")
+
+      subscribeConversationRuntime(convId, vi.fn())
+
+      const [input, options] = mocks.subscribe.mock.calls[0]
+      expect(input.afterSequence).toBe(40)
+
+      options.onData({
+        kind: "snapshot",
+        snapshot: {
+          epoch: "epoch-completed",
+          turnId: "turn-1",
+          status: "completed",
+          lastSequence: 40,
+          firstSequence: 41,
+          events: [],
+          startedAtMs: Date.now(),
+          updatedAtMs: Date.now(),
+        },
+      })
+
+      expect(localStorage.getItem(streamKey)).toBe("40")
+    })
+
+    it("does not use the message ordering sequence as a stream cursor", () => {
+      const convId = getTestConversationId()
+      localStorage.setItem(`ergatai:runtime:sequence:${convId}`, "999")
+
+      subscribeConversationRuntime(convId, vi.fn())
+
+      expect(mocks.subscribe.mock.calls[0][0].afterSequence).toBeUndefined()
     })
   })
 
   describe("Edge cases", () => {
     it("should handle resumption with empty events array", () => {
       const convId = getTestConversationId()
-      localStorage.setItem(`ergatai:runtime:sequence:${convId}`, "100")
+      localStorage.setItem(`ergatai:runtime-stream:sequence:${convId}`, "100")
 
       const listener = vi.fn()
       subscribeConversationRuntime(convId, listener)

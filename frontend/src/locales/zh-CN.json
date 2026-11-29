@@ -57,7 +57,10 @@
   "retry": {
     "autoRetrying": "正在自动重试 {{attempt}}/{{max}}",
     "retryIn": "· {{seconds}} 秒后重试",
-    "retrying": "· 正在重试…"
+    "retrying": "· 正在重试…",
+    "deliveryFailed": "自动重试后消息仍未送达",
+    "deliveryFailedWithDetail": "消息投递失败：{{detail}}",
+    "deliveryStalled": "自动重试未能继续，请重新发送"
   },
   "mock": {
     "currentTask": "当前任务",

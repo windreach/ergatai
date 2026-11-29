@@ -840,7 +840,6 @@ pub async fn stream_conversation_runtime(
         Initial {
             snapshot: Box<ConversationRuntimeSnapshot>,
             snapshot_sent: bool,
-            events: std::collections::VecDeque<RuntimeEvent>,
             receiver: tokio::sync::broadcast::Receiver<RuntimeEvent>,
             last_sequence: u64,
             /// Track consecutive serialization failures to prevent infinite loops
@@ -858,9 +857,8 @@ pub async fn stream_conversation_runtime(
 
     let stream = futures::stream::unfold(
         RuntimeStreamState::Initial {
-            snapshot: Box::new(initial.clone()),
+            snapshot: Box::new(initial),
             snapshot_sent: false,
-            events: initial.events.into(),
             receiver,
             last_sequence,
             consecutive_failures: 0,
@@ -872,7 +870,6 @@ pub async fn stream_conversation_runtime(
                     RuntimeStreamState::Initial {
                         snapshot,
                         mut snapshot_sent,
-                        mut events,
                         receiver,
                         last_sequence,
                         mut consecutive_failures,
@@ -896,7 +893,6 @@ pub async fn stream_conversation_runtime(
                                     RuntimeStreamState::Initial {
                                         snapshot,
                                         snapshot_sent,
-                                        events,
                                         receiver,
                                         last_sequence,
                                         consecutive_failures,
@@ -910,7 +906,6 @@ pub async fn stream_conversation_runtime(
                                 RuntimeStreamState::Initial {
                                     snapshot,
                                     snapshot_sent,
-                                    events,
                                     receiver,
                                     last_sequence,
                                     consecutive_failures,
@@ -918,47 +913,10 @@ pub async fn stream_conversation_runtime(
                             ));
                         }
 
-                        if let Some(event) = events.pop_front() {
-                            let last_sequence = event.sequence.max(last_sequence);
-                            let Ok(json) = serde_json::to_string(&event) else {
-                                consecutive_failures += 1;
-                                if consecutive_failures >= MAX_SERIALIZATION_FAILURES {
-                                    tracing::error!(
-                                        conversation_id = %conversation_id,
-                                        "SSE stream closing after {} consecutive event serialization failures",
-                                        consecutive_failures
-                                    );
-                                    return None;
-                                }
-                                return Some((
-                                    Ok::<Event, std::convert::Infallible>(
-                                        Event::default().comment("skipped"),
-                                    ),
-                                    RuntimeStreamState::Initial {
-                                        snapshot,
-                                        snapshot_sent,
-                                        events,
-                                        receiver,
-                                        last_sequence,
-                                        consecutive_failures,
-                                    },
-                                ));
-                            };
-                            // Reset failure counter on successful serialization
-                            consecutive_failures = 0;
-                            return Some((
-                                Ok(Event::default().data(json)),
-                                RuntimeStreamState::Initial {
-                                    snapshot,
-                                    snapshot_sent,
-                                    events,
-                                    receiver,
-                                    last_sequence,
-                                    consecutive_failures,
-                                },
-                            ));
-                        }
-
+                        // The snapshot already contains every historical event.
+                        // Re-sending them as individual SSE messages duplicates
+                        // payloads and frontend side effects; only live events
+                        // belong on the message channel from this point on.
                         Some((
                             Ok(Event::default().comment("live")),
                             RuntimeStreamState::Live {
@@ -1057,6 +1015,18 @@ pub async fn cancel_conversation_retry(
     if let Some(store) = crate::services::conversation_runtime::runtime_store() {
         store.clear_retry(&conversation_id).await;
     }
+
+    // `clear_retry` only pushes to the in-process runtime broadcast, which
+    // feeds `/conversations/{id}/runtime/stream`. The local chat transport
+    // watches `/agents/{id}/stream` (a NATS subscriber), so publish the
+    // terminal retry state there too. Otherwise stopping a retry leaves the
+    // transport waiting forever for a turn that will never start.
+    crate::mcp::message_delivery::publish_retry_cancelled(
+        &conversation_id,
+        &request.message_id,
+        "Automatic retry stopped",
+    )
+    .await;
 
     Json(serde_json::json!({ "success": true })).into_response()
 }

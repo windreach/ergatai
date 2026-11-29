@@ -22,6 +22,10 @@ pub struct TurnToken {
     /// Stable identifier shared by runtime events and the persisted projection.
     pub turn_id: String,
     pub accumulator: Arc<Mutex<TurnAccumulator>>,
+    /// Whether this turn was opened autonomously (e.g. by a Monitor wakeup).
+    /// Cached on the token so callers do not need the accumulator registry to
+    /// tell autonomous turns apart from prompt turns.
+    pub autonomous: bool,
 }
 
 /// Type alias for accumulator storage key: (conversation_id, generation)
@@ -655,6 +659,7 @@ impl OutputAccumulatorRegistry {
             generation,
             turn_id,
             accumulator,
+            autonomous: false,
         }
     }
 
@@ -691,12 +696,16 @@ impl OutputAccumulatorRegistry {
         if let Some(&generation) = generations.get(conversation_id) {
             if let Some(accumulator) = accumulators.get(&(conversation_id.to_string(), generation))
             {
-                let turn_id = accumulator.lock().await.turn_id.clone();
+                let guard = accumulator.lock().await;
+                let turn_id = guard.turn_id.clone();
+                let autonomous = guard.autonomous;
+                drop(guard);
                 return Some(TurnToken {
                     conversation_id: conversation_id.to_string(),
                     generation,
                     turn_id,
                     accumulator: accumulator.clone(),
+                    autonomous,
                 });
             }
         }

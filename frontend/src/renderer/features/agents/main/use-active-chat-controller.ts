@@ -390,9 +390,15 @@ const { messages: chatMessages, sendMessage, status, stop, setMessages } = useCh
     experimental_throttle: 50,  // Throttle updates to reduce re-renders during streaming
   })
 
-const messages = chatInvocation.messages?.length
-    ? chatInvocation.messages
-    : chatMessages
+const isLocalStreaming = status === "streaming" || status === "submitted"
+
+// During a locally-streaming turn, the AI SDK's `chatMessages` is the freshest
+// view (it already contains the optimistic user message), whereas the merged
+// runtime-session store can lag by a frame. Prefer it while streaming to avoid
+// a blank gap before the message appears; otherwise use the merged store view.
+const messages = isLocalStreaming
+    ? chatMessages
+    : (chatInvocation.messages?.length ? chatInvocation.messages : chatMessages)
 
 const sendMessageRef = useRef(sendMessage)
 
@@ -404,8 +410,6 @@ const stopRef = useRef(stop)
 // react-doctor-disable-next-line no-ref-current-in-render
 stopRef.current = stop
 
-const isLocalStreaming = status === "streaming" || status === "submitted"
-
 const isInitialPromptBusy =
     (pendingInitialPrompt?.status === "pending" ||
       pendingInitialPrompt?.status === "dispatching" ||
@@ -413,10 +417,6 @@ const isInitialPromptBusy =
     conversationRuntime?.status !== "completed" &&
     conversationRuntime?.status !== "error"
 
-// A persisted runtime snapshot can outlive the durable chat history on a page
-// refresh (hydration race). Until durable messages have loaded, do not treat
-// a completed/error/idle runtime snapshot as an active turn. A genuinely
-// streaming turn is still shown immediately.
 const durableMessagesLoaded = persistedMessagesLoading !== true
 
 const runtimeIsStreaming = conversationRuntime?.status === "streaming"
@@ -430,33 +430,6 @@ const isBackendStreaming =
 const isRuntimeStreaming =
     runtimeIsStreaming ||
     (durableMessagesLoaded && sessionIsStreaming)
-
-const isStreaming = isLocalStreaming || isBackendStreaming
-
-
-const streamingStatus = isLocalStreaming
-    ? status
-    : isStreaming
-      ? "streaming"
-      : status
-
-const isStreamingRef = useRef(isStreaming)
-
-// react-doctor-disable-next-line no-ref-current-in-render
-isStreamingRef.current = isStreaming
-
-const {
-    currentPlanPathAtom,
-    setCurrentPlanPath,
-    apiPlanPath,
-    planLoading,
-    refetchPlan,
-  } = useActiveChatPlan({
-    conversationId,
-    parentChatId,
-    status,
-    isStreaming,
-  })
 
 const {
     collaborationParticipants,
@@ -481,6 +454,32 @@ const collaborationSession = useCollaborationSession({
     participants: collaborationParticipants,
     enabled: collaborationSessionEnabled && !isArchived,
     pollingEnabled: collaborationSessionEnabled && isVisiblePane,
+  })
+
+const isStreaming = isLocalStreaming || isBackendStreaming
+
+const streamingStatus = isLocalStreaming
+    ? status
+    : isStreaming
+      ? "streaming"
+      : status
+
+const isStreamingRef = useRef(isStreaming)
+
+// react-doctor-disable-next-line no-ref-current-in-render
+isStreamingRef.current = isStreaming
+
+const {
+    currentPlanPathAtom,
+    setCurrentPlanPath,
+    apiPlanPath,
+    planLoading,
+    refetchPlan,
+  } = useActiveChatPlan({
+    conversationId,
+    parentChatId,
+    status,
+    isStreaming,
   })
 
 const compactingConversations = useAtomValue(compactingConversationsAtom)
@@ -716,9 +715,13 @@ const {
       setGroupAgentRuntimeStatuses,
       trackMessageSent,
       submitImplicitInteraction: (text: string) => {
+        // Without a collaboration session there is nothing to record the message
+        // against, and the conversation id is not a valid session id.
+        const sessionId = collaborationSession.session?.id
+        if (!sessionId) return
         void trpcClient.ergatai.submitCollaborationInteraction
           .mutate({
-            sessionId: collaborationSession.session?.id || conversationId,
+            sessionId,
             interaction: {
               type: "message_submitted",
               chatId: parentChatId,

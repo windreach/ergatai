@@ -119,6 +119,82 @@ impl PermissionHandler for YoloPermissionHandler {
 /// How long to wait for a user decision before default-deny.
 const INTERACTIVE_PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// How long a permission gate waits for another agent to release a file lock
+/// before rejecting the tool call.
+///
+/// File locks are held only for the duration of a single tool call (well under
+/// a second in normal use), so a short bounded wait turns most "another agent
+/// is editing this file" conflicts into a successful edit instead of aborting
+/// the whole prompt turn.
+const DEFAULT_LOCK_CONFLICT_WAIT: Duration = Duration::from_secs(30);
+const LOCK_CONFLICT_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+/// Only show a "waiting for lock" notice once the conflict lasts past this
+/// debounce, so sub-second conflicts never flash a message.
+const LOCK_CONFLICT_WAIT_NOTICE_AFTER: Duration = Duration::from_secs(1);
+
+fn lock_conflict_wait() -> Duration {
+    std::env::var("ERGATAI_LOCK_CONFLICT_WAIT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_LOCK_CONFLICT_WAIT)
+}
+
+/// Phase of a file-lock conflict notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockConflictPhase {
+    /// The conflict has lasted past the short debounce; the gate is waiting.
+    Waiting,
+    /// The wait budget elapsed; the tool call is being rejected.
+    TimedOut,
+    /// The conflicting lock was released and the gate is proceeding. Used only
+    /// to clear the transient "waiting" status line.
+    Resolved,
+}
+
+/// Details of a file-lock conflict.
+///
+/// The runtime cannot resolve conversation names or publish to a conversation
+/// itself, so the API layer installs a notifier via
+/// [`set_lock_conflict_notifier`] to turn this into user-visible text.
+#[derive(Debug, Clone)]
+pub struct LockConflictNotice {
+    /// Which phase this notice describes.
+    pub phase: LockConflictPhase,
+    /// Agent whose tool call was blocked.
+    pub agent_id: String,
+    /// Session of the blocked agent.
+    pub session_id: String,
+    /// File that could not be locked.
+    pub path: String,
+    /// Tool kind label (e.g. "Edit", "Execute").
+    pub tool: String,
+    /// Agent currently holding the write lock (runtime id; may be empty).
+    pub owner_agent_id: String,
+    /// Session currently holding the write lock (may be empty).
+    pub owner_session_id: String,
+    /// How long the permission gate has waited.
+    pub waited_ms: u64,
+}
+
+type LockConflictNotifier = std::sync::Arc<dyn Fn(LockConflictNotice) + Send + Sync>;
+
+static LOCK_CONFLICT_NOTIFIER: std::sync::OnceLock<LockConflictNotifier> =
+    std::sync::OnceLock::new();
+
+/// Install the process-wide callback that surfaces unresolved file-lock
+/// conflicts to the conversation. Implementations must not block: they run on
+/// the permission path and should spawn their own task.
+pub fn set_lock_conflict_notifier(notifier: LockConflictNotifier) {
+    let _ = LOCK_CONFLICT_NOTIFIER.set(notifier);
+}
+
+fn notify_lock_conflict(notice: LockConflictNotice) {
+    if let Some(notifier) = LOCK_CONFLICT_NOTIFIER.get() {
+        notifier(notice);
+    }
+}
+
 /// Retires a registered permission request when the evaluating future is
 /// cancelled (for example because the ACP connection or agent is stopping).
 ///
@@ -604,40 +680,159 @@ async fn try_pre_lock_files(
         resolved.push((path.clone(), project_id, lock_mgr));
     }
 
-    let mut acquired: Vec<(
+    // Acquire in a deterministic order. Two agents requesting the same set of
+    // files in opposite order would otherwise each hold one lock and wait for
+    // the other, deadlocking until the wait budget expires.
+    resolved.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let wait = lock_conflict_wait();
+    let wait_started = std::time::Instant::now();
+    let mut waiting_notified = false;
+    let mut last_conflict: Option<(String, String, String)> = None;
+
+    loop {
+        let mut acquired: Vec<(
+            std::sync::Arc<ergatai_lock::FileLockManager>,
+            String,
+            String,
+        )> = Vec::with_capacity(resolved.len());
+        let mut conflict: Option<(String, String, String)> = None;
+
+        for (path, project_id, lock_mgr) in &resolved {
+            match lock_mgr
+                .try_acquire_write_lock_preemptive(path, agent_id, session_id, project_id)
+                .await
+            {
+                Ok(_token) => {
+                    acquired.push((lock_mgr.clone(), path.clone(), project_id.clone()));
+                }
+                Err(ergatai_error::ErgataiError::LockConflict(reason)) => {
+                    let (owner_agent_id, owner_session_id) = lock_mgr
+                        .get_write_lock_holder(path)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| (String::new(), String::new()));
+                    conflict = Some((
+                        path.clone(),
+                        owner_agent_id,
+                        if owner_session_id.is_empty() {
+                            reason
+                        } else {
+                            owner_session_id
+                        },
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    release_pre_locks(&acquired, agent_id, session_id);
+                    return Err(e);
+                }
+            }
+        }
+
+        let Some((conflict_path, owner_agent_id, owner_session_id)) = conflict else {
+            // The lock was acquired. Clear the transient "waiting" status line
+            // so it does not linger for the rest of the turn. No success
+            // message is shown.
+            if waiting_notified {
+                let (path, owner_agent_id, owner_session_id) = last_conflict
+                    .take()
+                    .unwrap_or_else(|| (String::new(), String::new(), String::new()));
+                notify_lock_conflict(LockConflictNotice {
+                    phase: LockConflictPhase::Resolved,
+                    agent_id: agent_id.to_string(),
+                    session_id: session_id.to_string(),
+                    path,
+                    tool: tool_kind_label(kind).to_string(),
+                    owner_agent_id,
+                    owner_session_id,
+                    waited_ms: wait_started.elapsed().as_millis() as u64,
+                });
+            }
+            return Ok(());
+        };
+
+        // Never hold a partial set while waiting: another agent may be waiting
+        // for one of the locks we already grabbed.
+        release_pre_locks(&acquired, agent_id, session_id);
+
+        last_conflict = Some((
+            conflict_path.clone(),
+            owner_agent_id.clone(),
+            owner_session_id.clone(),
+        ));
+        let waited = wait_started.elapsed();
+
+        if !waiting_notified && waited >= LOCK_CONFLICT_WAIT_NOTICE_AFTER {
+            waiting_notified = true;
+            notify_lock_conflict(LockConflictNotice {
+                phase: LockConflictPhase::Waiting,
+                agent_id: agent_id.to_string(),
+                session_id: session_id.to_string(),
+                path: conflict_path.clone(),
+                tool: tool_kind_label(kind).to_string(),
+                owner_agent_id: owner_agent_id.clone(),
+                owner_session_id: owner_session_id.clone(),
+                waited_ms: waited.as_millis() as u64,
+            });
+        }
+
+        if waited >= wait {
+            tracing::warn!(
+                agent_id = %agent_id,
+                path = %conflict_path,
+                owner_agent_id = %owner_agent_id,
+                owner_session_id = %owner_session_id,
+                waited_ms = waited.as_millis() as u64,
+                "try_pre_lock_files: lock conflict outlived the wait budget, rejecting"
+            );
+            notify_lock_conflict(LockConflictNotice {
+                phase: LockConflictPhase::TimedOut,
+                agent_id: agent_id.to_string(),
+                session_id: session_id.to_string(),
+                path: conflict_path.clone(),
+                tool: tool_kind_label(kind).to_string(),
+                owner_agent_id: owner_agent_id.clone(),
+                owner_session_id: owner_session_id.clone(),
+                waited_ms: waited.as_millis() as u64,
+            });
+            return Err(ergatai_error::ErgataiError::LockConflict(format!(
+                "{}: still locked by another agent after {}ms",
+                conflict_path,
+                waited.as_millis()
+            )));
+        }
+
+        tracing::debug!(
+            agent_id = %agent_id,
+            path = %conflict_path,
+            owner_agent_id = %owner_agent_id,
+            waited_ms = waited.as_millis() as u64,
+            "try_pre_lock_files: file locked by another agent, waiting before retry"
+        );
+        tokio::time::sleep(LOCK_CONFLICT_RETRY_INTERVAL).await;
+    }
+}
+
+/// Release locks acquired during one attempt of the pre-lock retry loop.
+fn release_pre_locks(
+    acquired: &[(
         std::sync::Arc<ergatai_lock::FileLockManager>,
         String,
         String,
-    )> = Vec::with_capacity(resolved.len());
-    for (path, project_id, lock_mgr) in &resolved {
-        match lock_mgr
-            .try_acquire_write_lock_preemptive(path, agent_id, session_id, project_id)
-            .await
-        {
-            Ok(_token) => {
-                acquired.push((lock_mgr.clone(), path.clone(), project_id.clone()));
-            }
-            Err(e) => {
-                for (mgr, locked_path, _) in &acquired {
-                    if let Err(release_err) =
-                        mgr.release_lock_on_tool_complete(locked_path, agent_id, session_id)
-                    {
-                        tracing::warn!(
-                            path = %locked_path,
-                            error = %release_err,
-                            "Failed to release lock during error cleanup"
-                        );
-                    }
-                }
-                return Err(ergatai_error::ErgataiError::LockConflict(format!(
-                    "{}: {}",
-                    path, e
-                )));
-            }
+    )],
+    agent_id: &str,
+    session_id: &str,
+) {
+    for (mgr, path, _project_id) in acquired {
+        if let Err(error) = mgr.release_lock_on_tool_complete(path, agent_id, session_id) {
+            tracing::warn!(
+                path = %path,
+                error = %error,
+                "Failed to release a pre-acquired lock while retrying"
+            );
         }
     }
-
-    Ok(())
 }
 
 /// Extract the command string from ACP raw_input JSON.
@@ -859,6 +1054,19 @@ mod tests {
         });
         let command = extract_command_from_raw_input(&raw_input);
         assert_eq!(command, "");
+    }
+
+    /// Prepare a temp directory as a project root: the lock subsystem opens a
+    /// git repository for its snapshot manager, so the directory must be one.
+    fn init_test_project(root: &std::path::Path, project_id: &str) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["init", "-q"])
+            .status()
+            .expect("spawn git init");
+        assert!(status.success(), "git init failed");
+        ergatai_lock::register_project_root(project_id, root).expect("register root");
     }
 
     fn create_test_request(options: Vec<PermissionOption>) -> RequestPermissionRequest {
@@ -1188,5 +1396,118 @@ mod tests {
         )]);
         let decision = select_allow_option(&request);
         assert_eq!(decision.option_id, None);
+    }
+
+    #[tokio::test]
+    async fn test_pre_lock_waits_for_another_agent_to_release() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let project_id = format!("lock-wait-test-{}", std::process::id());
+        let file = root.join("shared.txt");
+        std::fs::write(&file, "hello").expect("write file");
+
+        init_test_project(&root, &project_id);
+        ergatai_lock::init_file_access(&project_id, &root)
+            .await
+            .expect("init file access");
+        let lock_mgr = ergatai_lock::get_lock_manager(&project_id)
+            .await
+            .expect("lock manager");
+
+        let path = file.to_string_lossy().to_string();
+        lock_mgr
+            .try_acquire_write_lock_preemptive(&path, "agent-a", "session-a", &project_id)
+            .await
+            .expect("agent-a lock");
+
+        // Release the conflicting lock shortly after the second agent starts
+        // waiting. The pre-lock gate must retry instead of rejecting at once.
+        let release_mgr = lock_mgr.clone();
+        let release_path = path.clone();
+        let release_project = project_id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            release_mgr
+                .release_lock_on_tool_complete(&release_path, "agent-a", "session-a")
+                .expect("release agent-a lock");
+            let _ = release_project;
+        });
+
+        let started = std::time::Instant::now();
+        let result = try_pre_lock_files(
+            "agent-b",
+            "session-b",
+            &ToolKind::Edit,
+            std::slice::from_ref(&path),
+            None,
+        )
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "second agent should acquire the lock after waiting: {result:?}"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "expected the gate to wait for the conflicting lock"
+        );
+
+        let _ = lock_mgr.release_lock_on_tool_complete(&path, "agent-b", "session-b");
+        ergatai_lock::unregister_project_roots(&project_id);
+    }
+
+    #[tokio::test]
+    async fn test_pre_lock_releases_partial_set_before_retry() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let project_id = format!("lock-partial-test-{}", std::process::id());
+        let first = root.join("a.txt");
+        let second = root.join("b.txt");
+        std::fs::write(&first, "a").expect("write a");
+        std::fs::write(&second, "b").expect("write b");
+
+        init_test_project(&root, &project_id);
+        ergatai_lock::init_file_access(&project_id, &root)
+            .await
+            .expect("init file access");
+        let lock_mgr = ergatai_lock::get_lock_manager(&project_id)
+            .await
+            .expect("lock manager");
+
+        let first_path = first.to_string_lossy().to_string();
+        let second_path = second.to_string_lossy().to_string();
+        lock_mgr
+            .try_acquire_write_lock_preemptive(&second_path, "agent-a", "session-a", &project_id)
+            .await
+            .expect("agent-a lock on second file");
+
+        let release_mgr = lock_mgr.clone();
+        let release_path = second_path.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            release_mgr
+                .release_lock_on_tool_complete(&release_path, "agent-a", "session-a")
+                .expect("release agent-a lock");
+        });
+
+        let locations = vec![first_path.clone(), second_path.clone()];
+        let result =
+            try_pre_lock_files("agent-b", "session-b", &ToolKind::Edit, &locations, None).await;
+        assert!(
+            result.is_ok(),
+            "expected the retry to acquire both files: {result:?}"
+        );
+
+        // The first file must NOT stay locked by agent-b across the failed
+        // attempt; the successful retry acquired it again.
+        let holder = lock_mgr
+            .get_write_lock_holder(&first_path)
+            .expect("holder query")
+            .expect("first file locked");
+        assert_eq!(holder, ("agent-b".to_string(), "session-b".to_string()));
+
+        let _ = lock_mgr.release_lock_on_tool_complete(&first_path, "agent-b", "session-b");
+        let _ = lock_mgr.release_lock_on_tool_complete(&second_path, "agent-b", "session-b");
+        ergatai_lock::unregister_project_roots(&project_id);
     }
 }

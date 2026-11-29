@@ -834,16 +834,7 @@ async fn begin_turn_lifecycle(
     // new turn (e.g. a user prompt) so output is not lost or merged.
     let current_token = task_current_turn_token.read().clone();
     if let Some(t) = current_token {
-        let is_autonomous =
-            if let Some(reg) = crate::output_accumulator::get_global_accumulator_registry() {
-                if let Some(acc) = reg.get(&t).await {
-                    acc.lock().await.autonomous
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
+        let is_autonomous = t.autonomous;
         if is_autonomous {
             end_turn_lifecycle(
                 &Some(t),
@@ -874,7 +865,8 @@ async fn begin_turn_lifecycle(
 
     let turn_token =
         if let Some(registry) = crate::output_accumulator::get_global_accumulator_registry() {
-            let token = registry.begin_turn(conversation_id).await;
+            let mut token = registry.begin_turn(conversation_id).await;
+            token.autonomous = autonomous;
             // Stamp autonomous/agent metadata onto the accumulator for idle
             // finalization and sender attribution outside the connection task.
             if let Some(acc) = registry.get(&token).await {
@@ -6712,17 +6704,7 @@ impl AcpBackendInterface for AcpBackend {
                         Some(t) => t,
                         None => continue,
                     };
-                    let is_autonomous = if let Some(reg) =
-                        crate::output_accumulator::get_global_accumulator_registry()
-                    {
-                        if let Some(acc) = reg.get(&token).await {
-                            acc.lock().await.autonomous
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
+                    let is_autonomous = token.autonomous;
                     if !is_autonomous {
                         continue;
                     }

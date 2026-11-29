@@ -93,6 +93,7 @@ export {
   persistSequence,
   readPersistedSequence,
   removePersistedSequence,
+  type RuntimeSequenceStorage,
 } from "./runtime-sequence-persistence"
 
 export {

@@ -1,14 +1,15 @@
 import i18n from "@/lib/i18n"
 "use client"
 
-import { useCallback, useState } from "react"
+import { useCallback, useMemo, useState } from "react"
 import { useAtom } from "jotai"
-import { Bot, KeyRound, Plus, Trash2 } from "lucide-react"
+import { Bot, KeyRound, Loader2, Plus, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { trpc } from "@/lib/trpc"
 import {
+  type AgentProfileWithStatus,
   type AgentRegistration,
   getAgentProfileName,
   getCoreAgentDisplayName,
@@ -18,29 +19,113 @@ import { AddAgentDialog } from "./add-agent-dialog"
 import { AgentAvatar } from "./agent-avatar"
 
 interface ManageAgentsAgentSectionProps {
+  /** Installed backend profiles; the source of truth for agents in chats. */
+  profiles: AgentProfileWithStatus[]
+  isLoading: boolean
   /** Switch to the Providers section focused on this profile. */
   onManageProviders: (profileName: string) => void
 }
 
+/**
+ * One card in the Agent section.
+ *
+ * `backendProfileIds` carries every backend row that shares this profile name.
+ * Legacy databases can contain duplicate registrations for the same name, and
+ * deleting the card must remove all of them instead of leaving a clone behind.
+ */
+interface AgentCard {
+  key: string
+  backendProfileIds: string[]
+  profileName: string
+  name: string
+  runtimeId: string
+  startupCommand: string
+  avatarUrl?: string
+}
+
 export function ManageAgentsAgentSection({
+  profiles = [],
+  isLoading,
   onManageProviders,
 }: ManageAgentsAgentSectionProps) {
   const [dialogOpen, setDialogOpen] = useState(false)
   const [registeredAgents, setRegisteredAgents] = useAtom(registeredAgentsAtom)
   const utils = trpc.useUtils()
 
+  const agentCards = useMemo(() => {
+    // Local registrations only provide display overrides (name / avatar /
+    // runtime). The backend profile list decides which agents exist.
+    const registrationsByName = new Map<string, AgentRegistration>()
+    for (const registration of registeredAgents) {
+      const profileName = getAgentProfileName(registration)
+      if (!registrationsByName.has(profileName)) {
+        registrationsByName.set(profileName, registration)
+      }
+    }
+
+    const cards: AgentCard[] = []
+    const cardsByName = new Map<string, AgentCard>()
+
+    for (const profile of profiles) {
+      if (!profile.installed) continue
+      const registration = registrationsByName.get(profile.name)
+      const existing = cardsByName.get(profile.name)
+      if (existing) {
+        existing.backendProfileIds.push(profile.id)
+        continue
+      }
+
+      const card: AgentCard = {
+        key: profile.name,
+        backendProfileIds: [profile.id],
+        profileName: profile.name,
+        name:
+          registration?.name ||
+          getCoreAgentDisplayName(profile.name) ||
+          profile.name,
+        runtimeId: registration?.runtimeId || profile.name,
+        startupCommand: profile.command,
+        avatarUrl: registration?.avatarUrl ?? profile.avatar_url ?? undefined,
+      }
+      cardsByName.set(profile.name, card)
+      cards.push(card)
+    }
+
+    // Keep local-only registrations visible (for example a profile the backend
+    // has not reported yet) instead of silently dropping them.
+    for (const registration of registeredAgents) {
+      const profileName = getAgentProfileName(registration)
+      if (cardsByName.has(profileName)) continue
+
+      const card: AgentCard = {
+        key: profileName,
+        backendProfileIds: [],
+        profileName,
+        name:
+          registration.name ||
+          getCoreAgentDisplayName(profileName) ||
+          profileName,
+        runtimeId: registration.runtimeId || profileName,
+        startupCommand: registration.startupCommand,
+        avatarUrl: registration.avatarUrl,
+      }
+      cardsByName.set(profileName, card)
+      cards.push(card)
+    }
+
+    return cards
+  }, [profiles, registeredAgents])
+
   const handleCreateAgent = useCallback(
     (agent: AgentRegistration) => {
       setRegisteredAgents((current) => [...current, agent])
+      void utils.ergatai.listProfilesWithStatus.invalidate()
       toast.success(i18n.t("{{name}} registered", { name: agent.name }))
     },
-    [setRegisteredAgents],
+    [setRegisteredAgents, utils.ergatai.listProfilesWithStatus],
   )
 
   const deleteProfileMutation = trpc.ergatai.deleteProfile.useMutation({
-    onSuccess: () => {
-      toast.success(i18n.t("Profile deleted from backend"))
-    },
     onError: (error) => {
       toast.error(i18n.t("Failed to delete from backend"), {
         description: error.message,
@@ -52,17 +137,24 @@ export function ManageAgentsAgentSection({
   })
 
   const handleDeleteRegistration = useCallback(
-    async (agent: AgentRegistration) => {
+    async (card: AgentCard) => {
       try {
-        await deleteProfileMutation.mutateAsync({ id: agent.id })
+        // Remove every backend row for this profile name so legacy duplicate
+        // registrations cannot resurface the card.
+        for (const id of card.backendProfileIds) {
+          await deleteProfileMutation.mutateAsync({ id })
+        }
         setRegisteredAgents((current) =>
-          current.filter((registration) => registration.id !== agent.id),
+          current.filter(
+            (registration) =>
+              getAgentProfileName(registration) !== card.profileName,
+          ),
         )
         toast.success(
-          i18n.t("{{name}} registration removed", { name: agent.name }),
+          i18n.t("{{name}} registration removed", { name: card.name }),
         )
       } catch {
-        toast.error(i18n.t("Failed to delete {{name}}", { name: agent.name }), {
+        toast.error(i18n.t("Failed to delete {{name}}", { name: card.name }), {
           description: i18n.t(
             "The registration was not removed. Please try again.",
           ),
@@ -95,7 +187,14 @@ export function ManageAgentsAgentSection({
         </Button>
       </div>
 
-      {registeredAgents.length === 0 ? (
+      {isLoading && agentCards.length === 0 ? (
+        <div className="flex items-center justify-center py-10">
+          <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+          <span className="ml-2 text-sm text-muted-foreground">
+            {i18n.t("Loading agents...")}
+          </span>
+        </div>
+      ) : agentCards.length === 0 ? (
         <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border px-6 py-12 text-center">
           <Bot className="h-6 w-6 text-muted-foreground/60" />
           <p className="text-sm font-medium text-foreground">
@@ -109,13 +208,13 @@ export function ManageAgentsAgentSection({
         </div>
       ) : (
         <div className="grid gap-3 md:grid-cols-2">
-          {registeredAgents.map((agent) => {
+          {agentCards.map((agent) => {
             const displayName =
               getCoreAgentDisplayName(agent.runtimeId) ?? agent.runtimeId
 
             return (
               <article
-                key={agent.id}
+                key={agent.key}
                 className="flex min-h-[132px] flex-col justify-between rounded-xl border border-border/60 bg-muted/10 p-3.5 transition-shadow duration-150 hover:shadow-sm"
               >
                 <div className="flex items-start justify-between gap-2">
@@ -132,7 +231,7 @@ export function ManageAgentsAgentSection({
                       variant="ghost"
                       size="icon"
                       className="h-6 w-6 text-muted-foreground hover:text-foreground"
-                      onClick={() => onManageProviders(getAgentProfileName(agent))}
+                      onClick={() => onManageProviders(agent.profileName)}
                       title={i18n.t("Manage providers")}
                       aria-label={i18n.t(
                         "Manage providers for {{name}}",

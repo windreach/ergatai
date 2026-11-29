@@ -15,7 +15,7 @@
  * - Does not create duplicate Chat/transport state
  */
 
-import { useCallback, useEffect, useMemo, useRef } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react"
 import { useConversationInvocation, useSessionState } from "../../conversation"
 import { useRuntimeSessionMessageProjection } from "../../conversation"
 import { getAdapterRegistry, type AdapterState } from "../../conversation"
@@ -141,7 +141,10 @@ export function useMainChatInvocation({
     [safePersistedMessages],
   )
 
-  const rawLocalMessages = useMemo(() => existingChat?.messages ?? [], [existingChat?.messages])
+  const rawLocalMessages = useMemo(
+    () => existingChat?.messages ?? [],
+    [existingChat?.messages, existingChat?.messages?.length],
+  )
   const isLocalStreaming =
     existingChat?.status === "streaming" || existingChat?.status === "submitted"
   const localSessionMessages = useMemo(
@@ -311,7 +314,7 @@ export function useMainChatInvocation({
   // Phase 16: Register runtime adapter that delegates to existing Chat instance
   // This allows the service to leverage AI SDK's stream handling
   // Phase 18: Added subscribe() to synchronize adapter state with service
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!existingChat) return
 
     // Map Chat status to ConversationStatus
@@ -469,19 +472,26 @@ export function useMainChatInvocation({
         }
       }
 
-      // Add files
+      // Add files (only those with embedded content)
       if (item.files && item.files.length > 0) {
         for (const f of item.files) {
-          parts.push({
-            type: "data-file",
-            data: {
-              url: f.url,
-              mediaType: f.mediaType,
-              filename: f.filename,
-              size: f.size,
-              base64Data: f.base64Data,
-            },
-          })
+          if (f.base64Data) {
+            parts.push({
+              type: "data-file",
+              data: {
+                url: f.url,
+                mediaType: f.mediaType,
+                filename: f.filename,
+                size: f.size,
+                base64Data: f.base64Data,
+              },
+            })
+          }
+        }
+        // Path-only files are sent as references instead of content
+        const pathOnly = item.files.filter((f) => f.path && !f.base64Data)
+        if (pathOnly.length > 0) {
+          parts.push({ type: "text", text: pathOnly.map((f) => f.path).join("\\n") })
         }
       }
 

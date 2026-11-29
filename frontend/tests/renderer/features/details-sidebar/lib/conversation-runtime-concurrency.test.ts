@@ -259,7 +259,7 @@ describe("Conversation Runtime - Concurrency and Stress", () => {
 
       // Check localStorage
       const stored = localStorage.getItem(
-        `ergatai:runtime:sequence:${convId}`
+        `ergatai:runtime-stream:sequence:${convId}`
       )
       expect(stored).toBe("100")
     })

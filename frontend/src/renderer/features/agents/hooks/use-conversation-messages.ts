@@ -539,6 +539,7 @@ class ConversationPipeline {
           // Reset per-turn smoothing state when a new turn begins.
           if (this.turnFinished && type !== "done") {
             this.turnFinished = false
+            this.doneReceived = false
             this.receivedText = ""
             this.revealedLength = 0
             this.state = { ...this.state, messages: this.state.messages.filter((m) => !isPreview(m)) }
@@ -565,7 +566,15 @@ class ConversationPipeline {
               agentId: this.agentId,
               event: deltaEvent,
             })
-            this.state = { ...this.state, error: new Error(deltaEvent.message ?? i18n.t('Agent error')) }
+            this.turnFinished = true
+            this.doneReceived = false
+            this.receivedText = ""
+            this.revealedLength = 0
+            this.state = {
+              ...this.state,
+              messages: this.state.messages.filter((m) => !isPreview(m)),
+              error: new Error(deltaEvent.message ?? i18n.t('Agent error')),
+            }
             this.notify()
             this.consecutiveStreamErrors = 0
             return
@@ -586,6 +595,16 @@ class ConversationPipeline {
           }
         },
         onError: (err) => {
+          if (!this.doneReceived) {
+            // Drop any in-flight preview so a failed turn does not leave a
+            // message pinned at the bottom of the list.
+            this.turnFinished = true
+            this.doneReceived = false
+            this.receivedText = ""
+            this.revealedLength = 0
+            this.state = { ...this.state, messages: this.state.messages.filter((m) => !isPreview(m)) }
+            this.notify()
+          }
           this.dispatch({ type: "stream_error", error: toError(err) })
           this.scheduleStreamRetry()
         },
@@ -622,6 +641,7 @@ class ConversationPipeline {
     // event after `done` already cleared state); guard against stale buffers.
     if (this.turnFinished) {
       this.turnFinished = false
+      this.doneReceived = false
       this.receivedText = ""
       this.revealedLength = 0
       this.state = { ...this.state, messages: this.state.messages.filter((m) => !isPreview(m)) }

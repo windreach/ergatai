@@ -156,7 +156,10 @@ fn is_permanent_delivery_error(error: &ErgataiError) -> bool {
 
 /// Publish a retry status event to the target conversation so the UI can show
 /// an in-place counter instead of one error message per attempt.
-async fn publish_retry_event(conversation_id: &str, event: ergatai_runtime::AgentOutputEvent) {
+pub(crate) async fn publish_retry_event(
+    conversation_id: &str,
+    event: ergatai_runtime::AgentOutputEvent,
+) {
     let Some(publisher) = ergatai_runtime::get_global_output_publisher() else {
         return;
     };
@@ -167,6 +170,36 @@ async fn publish_retry_event(conversation_id: &str, event: ergatai_runtime::Agen
             "Failed to publish retry status event"
         );
     }
+}
+
+/// Publish a terminal `Retry { cancelled: true }` event to the conversation
+/// subject.
+///
+/// The in-process runtime store only feeds `/conversations/{id}/runtime/stream`.
+/// The local chat transport listens to `/agents/{id}/stream`, which is a NATS
+/// subscriber on `ergatai.conversation.message.{id}`. Publishing the cancelled
+/// state through NATS is what lets that transport close instead of staying
+/// stuck in the "streaming" state forever.
+pub(crate) async fn publish_retry_cancelled(
+    conversation_id: &str,
+    message_id: &str,
+    message: &str,
+) {
+    publish_retry_event(
+        conversation_id,
+        ergatai_runtime::AgentOutputEvent::Retry {
+            role: "assistant".to_string(),
+            attempt: 0,
+            max_attempts: MAX_DELIVER_U32,
+            delay_ms: 0,
+            next_retry_at_ms: 0,
+            message: message.to_string(),
+            error_name: None,
+            message_id: Some(message_id.to_string()),
+            cancelled: true,
+        },
+    )
+    .await;
 }
 
 /// Initialize or get the processed messages cache
@@ -675,6 +708,17 @@ async fn handle_message(msg: &Message, _progress_ack: ProgressAckGuard) {
             message_id = %payload.message_id,
             "Delivery retry cancelled by user — acking to discard"
         );
+        // Tell the conversation stream that the retry loop is over. Without
+        // this the local chat transport never receives a terminal event and
+        // the chat stays in the "streaming" state indefinitely.
+        if let Some(conversation_id) = payload.target_conversation_id.as_ref() {
+            publish_retry_cancelled(
+                &conversation_id.to_string(),
+                &payload.message_id,
+                "Automatic retry stopped",
+            )
+            .await;
+        }
         if let Err(ack_err) = msg.ack().await {
             warn!("Failed to ack cancelled message: {}", ack_err);
         }

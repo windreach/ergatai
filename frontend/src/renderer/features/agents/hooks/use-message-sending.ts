@@ -292,7 +292,7 @@ export function useMessageSending({
           },
         })),
       ...currentFiles
-        .filter((f) => !f.isLoading && f.url)
+        .filter((f) => !f.isLoading && f.url && f.base64Data)
         .map((f) => ({
           type: "data-file" as const,
           data: {
@@ -304,6 +304,16 @@ export function useMessageSending({
           },
         })),
     ]
+
+    // Path-only files (no base64) are sent as path references instead of
+    // embedding their contents, so large files do not bloat the message.
+    const pathOnlyFiles = currentFiles.filter((f) => !f.isLoading && f.url && f.path && !f.base64Data)
+    if (pathOnlyFiles.length > 0) {
+      parts.push({
+        type: "text" as const,
+        text: pathOnlyFiles.map((f) => f.path).join("\\n"),
+      })
+    }
 
     // Add text contexts as mention tokens
     let mentionPrefix = ""
@@ -596,7 +606,7 @@ export function useMessageSending({
       if (sendingParentChatId) {
         clearLoading(setLoadingMarker, sendingConversationId)
       }
-      (console as any).error("[ChatSend] Failed to send message:", error)
+      (console as any).warn("[ChatSend] Failed to send message:", error)
       (toast as any).error(error instanceof Error ? error.message : i18n.t('Failed to send message'))
       // Restore editor content so the user can retry
       (inputRefsRef.current.editor.current as { getValue?: () => string; clear?: () => void; setValue?: (value: string) => void } | null)?.setValue?.(
@@ -737,7 +747,7 @@ export function useMessageSending({
         await messagingRef.current.sendMessageRef.current({ id: `msg-${Date.now()}`, role: "user", parts })
       }
     } catch (error) {
-      (console as any).error("[handleForceSend] Error sending message:", error)
+      (console as any).warn("[handleForceSend] Error sending message:", error)
       // Restore editor content so the user can retry
       (inputRefsRef.current.editor.current as { getValue?: () => string; clear?: () => void; setValue?: (value: string) => void } | null)?.setValue?.(text)
     }

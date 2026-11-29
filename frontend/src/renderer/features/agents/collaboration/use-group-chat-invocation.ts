@@ -15,7 +15,7 @@
  * - Group context (agents, isGroupChat) must be preserved across the migration
  */
 
-import { useCallback, useEffect, useMemo, useRef } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react"
 import { useChatInstance } from "../hooks/use-chat-instance"
 import { useConversationInvocation, useSessionState } from "../../conversation"
 import { getAdapterRegistry } from "../../conversation"
@@ -109,7 +109,7 @@ export function useGroupChatInvocation({
   const invocation = useConversationInvocation()
 
   // Phase 11: Register runtime adapter that delegates to existing Chat instance
-  useEffect(() => {
+  useLayoutEffect(() => {
     const adapter = {
       sendMessage: async ({
         role,

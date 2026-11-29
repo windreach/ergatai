@@ -17,6 +17,7 @@ import {
   isSupportedCoreAgentProfile,
   resolveRuntimeAgentIdFromCommand,
   type AgentProfileWithStatus,
+  type AgentRegistration,
 } from "../lib/agent-contract-api"
 import {
   desktopViewAtom,
@@ -81,13 +82,21 @@ export function AddAgentViewPage() {
     [allProfiles],
   )
 
-  // Auto-register installed profiles into local registered agents (one-time sync)
+  // Mirror every installed backend profile into the local registration store.
+  // This keeps the localStorage overlay (display name / avatar / runtime) in
+  // sync with the backend profile registry, which is the source of truth for
+  // which agents exist. Deduplicate by profile name because legacy databases
+  // can contain multiple rows for the same profile.
   useEffect(() => {
     if (!profilesQuery.data) return
-    const installed = profilesQuery.data.profiles.filter(
-      (profile: AgentProfileWithStatus) =>
-        profile.installed && isSupportedCoreAgentProfile(profile.name),
-    )
+    const installedByName = new Map<string, AgentProfileWithStatus>()
+    for (const profile of profilesQuery.data.profiles) {
+      if (!profile.installed) continue
+      if (!installedByName.has(profile.name)) {
+        installedByName.set(profile.name, profile)
+      }
+    }
+
     setRegisteredAgents((current) => {
       // Remove stale manual adapter registrations (node + /adapters/ path)
       // that are superseded by the auto-registered backend profiles.
@@ -98,55 +107,60 @@ export function AddAgentViewPage() {
             registration.startupCommand.includes("/adapters/")
           ),
       )
-      const existingIds = new Set(cleaned.map((registration) => registration.id))
-      const toAdd = installed
-        .filter((profile: AgentProfileWithStatus) => !existingIds.has(profile.id))
-        .map((profile: AgentProfileWithStatus) => ({
-          id: profile.id, // Use backend's stable ID
-          profileName: profile.name,
-          // Unified friendly display name ("Claude Code"), not the raw
-          // backend profile id ("claude-code"). Backend ids stay untouched.
-          name: getCoreAgentDisplayName(profile.name) ?? profile.name,
-          runtimeId: profile.name, // backend profile names are a superset of CoreAgentId
-          startupCommand: profile.command,
-          avatarUrl: profile.avatar_url || undefined, // Sync avatar from backend
-        }))
 
-      // Update existing agents with avatar_url and the unified display name
-      // from the backend (older registrations may still store raw ids like
-      // "claude-code" as their name). Custom profile names are preserved.
-      let mutated = false
-      const updated = cleaned.map((agent) => {
-        const backendProfile = installed.find(
-          (profile: AgentProfileWithStatus) => profile.id === agent.id,
-        )
-        if (!backendProfile) return agent
-        const displayName = isSupportedCoreAgentProfile(backendProfile.name)
-          ? (getCoreAgentDisplayName(backendProfile.name) ?? agent.name)
-          : agent.name
-        const needsAvatar =
-          Boolean(backendProfile.avatar_url) && !agent.avatarUrl
-        const needsRename = displayName !== agent.name
-        const needsProfileName = agent.profileName !== backendProfile.name
-        if (needsAvatar || needsRename || needsProfileName) {
+      const byProfileName = new Map<string, AgentRegistration>()
+      let mutated = cleaned.length !== current.length
+      for (const registration of cleaned) {
+        const profileName = getAgentProfileName(registration)
+        if (byProfileName.has(profileName)) {
+          // Drop duplicate local entries for the same backend profile.
           mutated = true
-          return {
-            ...agent,
-            profileName: backendProfile.name,
-            avatarUrl:
-              agent.avatarUrl ?? backendProfile.avatar_url ?? undefined,
-            name: displayName,
-          }
+          continue
         }
-        return agent
-      })
+        byProfileName.set(profileName, registration)
+      }
 
-      const merged = [...updated, ...toAdd]
-      return mutated ||
-        toAdd.length > 0 ||
-        merged.length !== current.length
-        ? merged
-        : current
+      for (const profile of installedByName.values()) {
+        const existing = byProfileName.get(profile.name)
+
+        if (!existing) {
+          byProfileName.set(profile.name, {
+            id: profile.id, // Use backend's stable ID
+            profileName: profile.name,
+            name: getCoreAgentDisplayName(profile.name) ?? profile.name,
+            runtimeId: profile.name, // backend profile names are a superset of CoreAgentId
+            startupCommand: profile.command,
+            avatarUrl: profile.avatar_url || undefined,
+          })
+          mutated = true
+          continue
+        }
+
+        // Known profiles use the canonical display name; custom profiles keep
+        // the name the user chose when registering them.
+        const displayName =
+          getCoreAgentDisplayName(profile.name) ?? existing.name
+        const nextAvatar = existing.avatarUrl ?? profile.avatar_url ?? undefined
+        if (
+          existing.id !== profile.id ||
+          existing.profileName !== profile.name ||
+          existing.name !== displayName ||
+          existing.startupCommand !== profile.command ||
+          existing.avatarUrl !== nextAvatar
+        ) {
+          mutated = true
+          byProfileName.set(profile.name, {
+            ...existing,
+            id: profile.id,
+            profileName: profile.name,
+            name: displayName,
+            startupCommand: profile.command,
+            avatarUrl: nextAvatar,
+          })
+        }
+      }
+
+      return mutated ? [...byProfileName.values()] : current
     })
   }, [profilesQuery.data, setRegisteredAgents])
 
@@ -309,6 +323,8 @@ export function AddAgentViewPage() {
 
             {activeSection === "agents" && (
               <ManageAgentsAgentSection
+                profiles={allProfiles}
+                isLoading={profilesQuery.isLoading}
                 onManageProviders={handleManageProviders}
               />
             )}

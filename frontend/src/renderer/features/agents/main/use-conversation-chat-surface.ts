@@ -292,11 +292,24 @@ export function useConversationChatSurface({
     runtimeStatus !== "completed" &&
     runtimeStatus !== "error"
 
+  const durableMessagesLoaded = persistedMessagesLoading !== true
   const isBackendStreaming =
     isInitialPromptBusy ||
     runtimeStatus === "streaming" ||
-    (persistedMessagesLoading !== true && sessionState?.isStreaming === true)
+    (durableMessagesLoaded && sessionState?.isStreaming === true)
   const isStreaming = isLocalStreaming || isBackendStreaming
+
+  // When a live turn ends, send the next queued message instead of leaving it
+  // parked. Only the streaming -> idle transition triggers, so a failing item
+  // is not retried in a loop.
+  const wasStreamingRef = useRef(isStreaming)
+  useEffect(() => {
+    const wasStreaming = wasStreamingRef.current
+    wasStreamingRef.current = isStreaming
+    if (!wasStreaming || isStreaming) return
+    const next = invocationQueue.find((item: { status?: string }) => item.status === "pending")
+    if (next) void handleSendFromQueue(next.id).catch(() => undefined)
+  }, [isStreaming, invocationQueue, handleSendFromQueue])
 
   const {
     isCreatingPr,

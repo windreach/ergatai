@@ -410,8 +410,8 @@ const ChatViewInner = memo(function ChatViewInner(props: {
       isInitialPromptBusy: _isInitialPromptBusy,
       isBackendStreaming: _isBackendStreaming,
       isRuntimeStreaming: _isRuntimeStreaming,
-      isStreaming: _isStreaming,
-      streamingStatus: _streamingStatus,
+      isStreaming,
+      streamingStatus,
       isStreamingRef: _isStreamingRef,
       currentPlanPathAtom: _currentPlanPathAtom,
       setCurrentPlanPath: _setCurrentPlanPath,
@@ -693,7 +693,7 @@ const ChatViewInner = memo(function ChatViewInner(props: {
           messagesSlot={
             <ActiveChatMessages
               messages={chatSurface.messages as any}
-              status={chatSurface.status}
+              status={streamingStatus}
               conversationId={conversationId}
               agentId={backendAgentId}
               chatId={parentChatId}
@@ -735,7 +735,7 @@ const ChatViewInner = memo(function ChatViewInner(props: {
         handleSendFromQueue={handleSendFromQueue}
         shouldShowStatusCard={shouldShowStatusCard}
         shouldShowStackedCards={shouldShowStackedCards}
-        isStreaming={chatSurface.isStreaming}
+        isStreaming={isStreaming}
         isCompacting={isCompacting}
         changedFilesForConversation={changedFilesForConversation}
         projectPath={projectPath}
