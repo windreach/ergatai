@@ -114,6 +114,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -134,6 +137,35 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           ls -lh
 
+      - name: Prepare release notes from changelog
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          extract_section() {
+            file="$1"
+            awk -v ver="$version" '
+              $0 ~ "^## \\[" ver "\\]" { found=1; next }
+              found && /^## \[/ { exit }
+              found { print }
+            ' "$file" | awk 'BEGIN { skip=1 } skip && /^$/ { next } { skip=0; print }' | sed -e '/^完整历史请参见/,$d' -e '/^\[[0-9]/d'
+          }
+
+          {
+            extract_section CHANGELOG.md
+            if [ -f CHANGELOG.zh-CN.md ]; then
+              echo
+              echo "---"
+              echo
+              extract_section CHANGELOG.zh-CN.md
+            fi
+          } > release-notes.md
+
+          if [ ! -s release-notes.md ]; then
+            echo "No changelog entry found for ${version}; using fallback." >&2
+            printf 'Release %s\n' "${GITHUB_REF_NAME}" > release-notes.md
+          fi
+          cat release-notes.md
+
       - name: Create release and upload assets
         uses: softprops/action-gh-release@v2
         with:
@@ -144,6 +176,7 @@ jobs:
             release-assets/*.dmg
             release-assets/Ergatai-*.zip
             release-assets/SHA256SUMS.txt
-          generate_release_notes: true
+          body_path: release-notes.md
+          generate_release_notes: false
           draft: false
           prerelease: false
